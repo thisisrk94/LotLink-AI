@@ -1,0 +1,6 @@
+{
+  "name": "LotLink AI",
+  "description": "Generative AI-powered business and evidence intelligence platform for manufacturing MSMEs by NIVERA AI LABS.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
