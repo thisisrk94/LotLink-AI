@@ -1,10 +1,15 @@
 import { useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   CheckCircle2,
+  Clock,
   FileQuestion,
   FileText,
+  GitCompare,
+  Info,
   Link2,
+  Loader2,
   Plus,
   Unlink,
   X,
@@ -15,10 +20,19 @@ import {
   computeClientCompleteness,
   computeClientQuantityChain,
   formatDate,
+  formatDateTime,
   getDocumentCategoryLabel,
+  isCompletedDoc,
+  isDemoDoc,
+  isPendingDoc,
 } from '../utils/reconcileClient.ts';
 import { DocumentSheetPreview } from '../components/DocumentSheetPreview.tsx';
-import { DocStatusLabel } from '../components/StatusText.tsx';
+import {
+  DocStatusLabel,
+  HumanReviewStatusLabel,
+  ReconciliationStatusLabel,
+  RecordOriginLabel,
+} from '../components/StatusText.tsx';
 
 interface Props {
   workspace: WorkspaceState;
@@ -47,14 +61,26 @@ export function BatchesView({ workspace, initialBatchId, onWorkspaceChange, onOp
   const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
   const [creating, setCreating] = useState(false);
 
+  const [batchTab, setBatchTab] = useState<'demo' | 'pending' | 'completed'>('demo');
+  const [runningRecon, setRunningRecon] = useState(false);
+
   const selectedBatch =
     workspace.batches.find((b) => b.id === selectedBatchId) || workspace.batches[0];
 
   const batchDocs = selectedBatch
     ? workspace.documents.filter((d) => selectedBatch.documentIds.includes(d.id) || d.batchId === selectedBatch.id)
     : [];
+  const demoDocs = batchDocs.filter(isDemoDoc);
+  const pendingDocs = batchDocs.filter(isPendingDoc);
+  const completedDocs = batchDocs.filter(isCompletedDoc);
   const unassignedDocs = workspace.documents.filter((d) => !d.batchId);
-  const chain = selectedBatch ? computeClientQuantityChain(selectedBatch, workspace.documents) : [];
+  const chain = selectedBatch
+    ? computeClientQuantityChain(
+        selectedBatch,
+        batchTab === 'completed' ? completedDocs : workspace.documents,
+        batchTab === 'demo' ? 'demo' : 'live'
+      )
+    : [];
   const comp = selectedBatch ? computeClientCompleteness(selectedBatch, workspace) : null;
 
   const handleCreateBatch = async (e: React.FormEvent) => {
@@ -101,6 +127,35 @@ export function BatchesView({ workspace, initialBatchId, onWorkspaceChange, onOp
       setSuccessMsg(attach ? 'Linked document to batch.' : 'Removed document from batch.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to update batch link.');
+    }
+  };
+
+  const handleRunReconciliation = async () => {
+    if (!selectedBatch) return;
+    setRunningRecon(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await api.runScopedReconciliation({
+        batchId: selectedBatch.id,
+        includeAiExplanation: true,
+      });
+      onWorkspaceChange(res.workspace);
+      if (res.skipped) {
+        setSuccessMsg(res.reason || 'No pending newly uploaded documents for this batch.');
+      } else if (res.skippedDuplicate) {
+        setSuccessMsg(`Already reconciled (${res.run?.id}). No duplicate run created.`);
+        setBatchTab('completed');
+      } else if (res.run) {
+        setBatchTab('completed');
+        setSuccessMsg(
+          `Reconciled ${res.run.documentIds.length} doc${res.run.documentIds.length === 1 ? '' : 's'} (Run ${res.run.id}). Awaiting human verification.`
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to run reconciliation.');
+    } finally {
+      setRunningRecon(false);
     }
   };
 
@@ -233,10 +288,79 @@ export function BatchesView({ workspace, initialBatchId, onWorkspaceChange, onOp
                 </div>
               </div>
 
-              {/* Chronological Evidence Timeline */}
-              <div className="bg-white border border-slate-200 rounded-lg p-5">
-                <h3 className="text-sm font-semibold text-slate-900 mb-4">Chronological traceability timeline</h3>
-                <ol className="relative space-y-5 pl-6 border-l border-slate-200">
+              {/* Three Clearly Separated Tabs Within Selected Batch */}
+              <div className="bg-white border border-slate-200 rounded-lg p-1.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Batch record categories">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={batchTab === 'demo'}
+                    onClick={() => setBatchTab('demo')}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      batchTab === 'demo'
+                        ? 'bg-slate-100 text-slate-900 border border-slate-300'
+                        : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+                    }`}
+                  >
+                    <Archive className="h-3.5 w-3.5 text-slate-500" />
+                    Demo / Historical Records
+                    <span className="font-mono tabular-nums text-[11px] font-semibold">{demoDocs.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={batchTab === 'pending'}
+                    onClick={() => setBatchTab('pending')}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      batchTab === 'pending'
+                        ? 'bg-amber-50 text-amber-900 border border-amber-200'
+                        : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+                    }`}
+                  >
+                    <Clock className="h-3.5 w-3.5 text-amber-600" />
+                    Pending Reconciliation
+                    <span className="font-mono tabular-nums text-[11px] font-semibold">{pendingDocs.length}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={batchTab === 'completed'}
+                    onClick={() => setBatchTab('completed')}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                      batchTab === 'completed'
+                        ? 'bg-teal-50 text-teal-900 border border-teal-200'
+                        : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+                    }`}
+                  >
+                    <GitCompare className="h-3.5 w-3.5 text-teal-700" />
+                    Reconciliation Completed
+                    <span className="font-mono tabular-nums text-[11px] font-semibold">{completedDocs.length}</span>
+                  </button>
+                </div>
+
+                {batchTab === 'pending' && pendingDocs.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={runningRecon}
+                    onClick={() => void handleRunReconciliation()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-md whitespace-nowrap"
+                  >
+                    {runningRecon ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <GitCompare className="h-3.5 w-3.5" />}
+                    Run Reconciliation
+                  </button>
+                )}
+              </div>
+
+              {/* Chronological Evidence Timeline (Demo & Completed Tabs) */}
+              {batchTab !== 'pending' && (
+                <div className="bg-white border border-slate-200 rounded-lg p-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                    <h3 className="text-sm font-semibold text-slate-900">
+                      {batchTab === 'demo' ? 'Historical traceability timeline' : 'Completed live-upload timeline'}
+                    </h3>
+                    <RecordOriginLabel origin={batchTab === 'demo' ? 'demo' : 'live_upload'} isDemo={batchTab === 'demo'} />
+                  </div>
+                  <ol className="relative space-y-5 pl-6 border-l border-slate-200">
                   {chain.map((step) => {
                     const doc = step.documentId
                       ? workspace.documents.find((d) => d.id === step.documentId)
@@ -291,8 +415,29 @@ export function BatchesView({ workspace, initialBatchId, onWorkspaceChange, onOp
                                   <DocStatusLabel status={doc.processingStatus} />
                                 </div>
                                 {step.deltaNote && (
-                                  <p className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200 rounded px-2.5 py-1.5 mt-1.5 max-w-xl">
+                                  <p className={`text-[11px] border rounded px-2.5 py-1.5 mt-1.5 max-w-xl ${step.explainedByQcHeld ? 'text-sky-900 bg-sky-50/80 border-sky-200' : 'text-amber-800 bg-amber-50/80 border-amber-200'}`}>
                                     {step.deltaNote}
+                                  </p>
+                                )}
+                                {step.qcAcceptedToDeliveryNote && (
+                                  <p className={`text-[11px] border rounded px-2.5 py-1.5 mt-1.5 max-w-xl flex items-start gap-1.5 ${step.qcAcceptedToDeliveryWeightDelta === 0 && (step.qcAcceptedToDeliveryPieceDelta === 0 || step.qcAcceptedToDeliveryPieceDelta === null || step.qcAcceptedToDeliveryPieceDelta === undefined) ? 'text-emerald-800 bg-emerald-50/70 border-emerald-200' : 'text-amber-800 bg-amber-50/80 border-amber-200'}`}>
+                                    <Info className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                                    <span>{step.qcAcceptedToDeliveryNote}</span>
+                                  </p>
+                                )}
+                                {step.processBalanceNote && (
+                                  <p className="text-[11px] text-slate-700 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 mt-1.5 max-w-xl">
+                                    {step.processBalanceNote}
+                                  </p>
+                                )}
+                                {step.mappingNote && (
+                                  <p className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded px-2.5 py-1.5 mt-1.5 max-w-xl">
+                                    {step.mappingNote}
+                                  </p>
+                                )}
+                                {step.pieceCountDeltaNote && !step.explainedByQcHeld && (
+                                  <p className="text-[11px] text-amber-800 bg-amber-50/80 border border-amber-200 rounded px-2.5 py-1.5 mt-1.5 max-w-xl">
+                                    {step.pieceCountDeltaNote}
                                   </p>
                                 )}
                               </div>
@@ -304,13 +449,73 @@ export function BatchesView({ workspace, initialBatchId, onWorkspaceChange, onOp
                           </div>
 
                           <div className="text-left sm:text-right shrink-0">
-                            <span className={`font-mono text-sm font-semibold tabular-nums ${missing ? 'text-rose-700' : 'text-slate-900'}`}>
-                              {step.quantity !== null ? `${step.quantity} ${step.unit}` : 'Missing'}
+                            <span className={`font-mono text-sm font-semibold tabular-nums ${missing ? 'text-rose-700' : step.mappingNeedsReview ? 'text-amber-800' : 'text-slate-900'}`}>
+                              {missing
+                                ? 'Missing'
+                                : step.stage === 'Production Register'
+                                  ? step.finishedOutputQuantity !== null && step.finishedOutputQuantity !== undefined
+                                    ? `${step.finishedOutputQuantity} ${step.finishedOutputUnit || step.unit} output`
+                                    : 'Review output'
+                                  : step.stage === 'Quality Inspection'
+                                    ? `${step.inspectedCount ?? step.pieceCount ?? '—'} ${step.qcCountUnit || 'pcs'} presented`
+                                    : step.quantity !== null
+                                      ? `${step.quantity} ${step.unit}`
+                                      : 'Review'}
                             </span>
+                            {step.stage === 'Production Register' && !missing && (
+                              <span className="block font-mono text-[11px] text-slate-600 tabular-nums mt-0.5">
+                                Input: {step.inputQuantity ?? '—'} {step.inputUnit || step.unit}
+                                {step.pieceCount !== null && step.pieceCount !== undefined ? ` · ${step.pieceCount} ${step.pieceCountUnit || 'pcs'}` : ''}
+                                {typeof step.nominalUnitWeight === 'number' ? ` (${step.nominalUnitWeight} kg/pc)` : ''}
+                              </span>
+                            )}
+                            {step.stage === 'Production Register' && typeof step.processBalanceQuantity === 'number' && step.processBalanceQuantity !== 0 && (
+                              <span className="block font-mono text-[11px] text-slate-500 tabular-nums">
+                                Process balance: {step.processBalanceQuantity} {step.processBalanceUnit || step.unit}
+                              </span>
+                            )}
+                            {step.stage === 'Quality Inspection' && !missing && (
+                              <div className="font-mono text-[11px] text-slate-600 tabular-nums mt-0.5 space-y-0.5">
+                                {typeof step.inspectedWeight === 'number' && (
+                                  <span className="block">
+                                    Presented wt: {step.inspectedWeight} {step.qcWeightUnit || step.unit}{step.qcWeightIsNominal ? ' nominal' : ''}
+                                  </span>
+                                )}
+                                {typeof step.acceptedCount === 'number' && (
+                                  <span className="block text-emerald-700">
+                                    Accepted: {step.acceptedCount} {step.qcCountUnit || 'pcs'}
+                                    {typeof step.acceptedWeight === 'number' ? ` (${step.acceptedWeight} ${step.qcWeightUnit || step.unit}${step.qcWeightIsNominal ? ' nom.' : ''})` : ''}
+                                  </span>
+                                )}
+                                {typeof step.heldCount === 'number' && step.heldCount > 0 && (
+                                  <span className="block text-sky-800">
+                                    Held: {step.heldCount} {step.qcCountUnit || 'pcs'}
+                                    {typeof step.heldWeight === 'number' ? ` (${step.heldWeight} ${step.qcWeightUnit || step.unit}${step.qcWeightIsNominal ? ' nom.' : ''})` : ''}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {step.stage === 'Delivery Challan' && !missing && step.pieceCount !== null && step.pieceCount !== undefined && (
+                              <span className="block font-mono text-[11px] text-slate-600 tabular-nums mt-0.5">
+                                {step.pieceCount} {step.pieceCountUnit || 'pcs'} dispatched
+                              </span>
+                            )}
+                            {step.stage === 'Delivery Challan' && step.qcAcceptedToDeliveryWeightDelta === 0 && (
+                              <span className="block font-mono text-[11px] text-emerald-700 tabular-nums">
+                                0 {step.unit} vs QC accepted
+                              </span>
+                            )}
                             {typeof step.deltaFromPrevious === 'number' && step.deltaFromPrevious !== 0 && (
-                              <span className="block font-mono text-[11px] text-amber-700 tabular-nums">
+                              <span className={`block font-mono text-[11px] tabular-nums ${step.explainedByQcHeld ? 'text-sky-800' : 'text-amber-700'}`}>
                                 {step.deltaFromPrevious > 0 ? '+' : ''}
-                                {step.deltaFromPrevious} {step.unit} vs prev
+                                {step.deltaFromPrevious} {step.unit} {step.stage === 'Delivery Challan' ? 'vs Production output' : step.stage === 'Quality Inspection' ? 'vs Production output' : 'vs prev'}
+                                {step.explainedByQcHeld ? ' (QC held)' : ''}
+                              </span>
+                            )}
+                            {typeof step.pieceCountDeltaFromPrevious === 'number' && step.pieceCountDeltaFromPrevious !== 0 && (
+                              <span className={`block font-mono text-[11px] tabular-nums ${step.explainedByQcHeld ? 'text-sky-800' : 'text-amber-700'}`}>
+                                {step.pieceCountDeltaFromPrevious > 0 ? '+' : ''}
+                                {step.pieceCountDeltaFromPrevious} {step.pieceCountUnit || 'pcs'} {step.stage === 'Delivery Challan' ? 'vs Production output' : 'vs prev'}
                               </span>
                             )}
                           </div>
@@ -318,41 +523,69 @@ export function BatchesView({ workspace, initialBatchId, onWorkspaceChange, onOp
                       </li>
                     );
                   })}
-                </ol>
-              </div>
-
-              {/* Associated Documents & Quick Attach */}
-              <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-semibold text-slate-900">Associated source documents</h3>
-                  <span className="font-mono text-xs text-slate-500 tabular-nums">{batchDocs.length} attached</span>
+                  </ol>
                 </div>
-                <ul className="divide-y divide-slate-100">
-                  {batchDocs.map((doc) => (
-                    <li key={doc.id} className="py-2.5 flex items-center justify-between gap-3 text-xs">
-                      <div className="min-w-0">
+              )}
+
+              {/* Tab-Scoped Associated Documents & Quick Attach */}
+              <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-slate-900">
+                    {batchTab === 'demo'
+                      ? 'Demo / Historical source documents'
+                      : batchTab === 'pending'
+                        ? 'Pending reconciliation uploads'
+                        : 'Reconciliation completed documents'}
+                  </h3>
+                  <span className="font-mono text-xs text-slate-500 tabular-nums">
+                    {(batchTab === 'demo' ? demoDocs : batchTab === 'pending' ? pendingDocs : completedDocs).length} records
+                  </span>
+                </div>
+                {(batchTab === 'demo' ? demoDocs : batchTab === 'pending' ? pendingDocs : completedDocs).length === 0 ? (
+                  <p className="text-xs text-slate-500 py-4 text-center">
+                    {batchTab === 'pending'
+                      ? 'No newly uploaded documents are awaiting reconciliation for this batch.'
+                      : batchTab === 'completed'
+                        ? 'No newly uploaded documents have completed reconciliation for this batch yet.'
+                        : 'No demonstration documents linked to this batch.'}
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-slate-100">
+                    {(batchTab === 'demo' ? demoDocs : batchTab === 'pending' ? pendingDocs : completedDocs).map((doc) => (
+                      <li key={doc.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSourceDocModal(doc)}
+                              className="font-mono font-medium text-teal-700 hover:underline truncate"
+                            >
+                              {doc.fileName}
+                            </button>
+                            <ReconciliationStatusLabel status={doc.reconciliationStatus} />
+                          </div>
+                          <span className="text-[11px] text-slate-500 block">
+                            <span className="font-mono">{doc.id}</span> · {getDocumentCategoryLabel(doc.category)} · {formatDateTime(doc.uploadedAt)}
+                            {doc.uploadSessionId ? ` · Session ${doc.uploadSessionId}` : ''}
+                          </span>
+                          {!isDemoDoc(doc) && (
+                            <div className="pt-0.5">
+                              <HumanReviewStatusLabel status={doc.humanReviewStatus} />
+                            </div>
+                          )}
+                        </div>
                         <button
                           type="button"
-                          onClick={() => setSourceDocModal(doc)}
-                          className="font-mono font-medium text-teal-700 hover:underline truncate block"
+                          onClick={() => handleAttach(doc.id, false)}
+                          className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-rose-700 px-2 py-1 rounded hover:bg-rose-50 whitespace-nowrap self-start sm:self-center"
                         >
-                          {doc.documentNumber || doc.fileName}
+                          <Unlink className="h-3 w-3" />
+                          Unlink
                         </button>
-                        <span className="text-[11px] text-slate-500">
-                          {getDocumentCategoryLabel(doc.category)} · {formatDate(doc.documentDate)}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleAttach(doc.id, false)}
-                        className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-rose-700 px-2 py-1 rounded hover:bg-rose-50 whitespace-nowrap"
-                      >
-                        <Unlink className="h-3 w-3" />
-                        Unlink
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                      </li>
+                    ))}
+                  </ul>
+                )}
 
                 {unassignedDocs.length > 0 && (
                   <div className="pt-3 border-t border-slate-100">

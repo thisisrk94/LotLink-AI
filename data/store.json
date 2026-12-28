@@ -240,7 +240,12 @@
           "verificationStatus": "confirmed",
           "updatedAt": "2026-11-12T10:05:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "verified_by_user"
     },
     {
       "id": "DOC-2026-002",
@@ -341,7 +346,12 @@
           "verificationStatus": "confirmed",
           "updatedAt": "2026-11-13T12:10:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "verified_by_user"
     },
     {
       "id": "DOC-2026-003",
@@ -432,7 +442,12 @@
           "verificationStatus": "needs_review",
           "updatedAt": "2026-11-15T08:40:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "pending"
     },
     {
       "id": "DOC-2026-004",
@@ -445,7 +460,7 @@
       "isDemo": true,
       "processingStatus": "needs_review",
       "aiProcessed": true,
-      "aiSummary": "Production register entry reporting 90 kg finished output (180 pcs SS-304 Drive Shafts) completed on CNC Line 2.",
+      "aiSummary": "Production register entry reporting 95 kg raw material input issued, 90 kg finished output (180 pcs SS-304 Drive Shafts at 0.5 kg nominal unit weight), and 5 kg process balance pending supervisor reconciliation.",
       "batchId": "batch-014",
       "documentNumber": "PR-2026-112",
       "documentDate": "2026-11-18",
@@ -453,8 +468,8 @@
       "materialDescription": "SS-304 Drive Shaft Assembly (180 pcs)",
       "quantity": 90,
       "unit": "kg",
-      "remarks": "Output count recorded as 180 pcs (90 kg finished weight). End-bit / turnings note not attached.",
-      "parsedText": "Register ID,Date,Batch Code,Machine,Input Ref,Finished Weight (kg),Finished Qty (pcs),Operator\nPR-2026-112,2026-11-18,LOT-2026-014,CNC-Line-2,JW-2026-044,90,180,V. Selvam",
+      "remarks": "Input material issued: 95 kg. Finished production output: 90 kg (180 pcs, nominal 0.5 kg/pc). Process balance: 5 kg, pending supervisor reconciliation.",
+      "parsedText": "Register ID,Date,Batch Code,Machine,Input Ref,Input Material Issued (kg),Finished Weight (kg),Finished Qty (pcs),Nominal Unit Weight (kg),Process Balance (kg),Operator\nPR-2026-112,2026-11-18,LOT-2026-014,CNC-Line-2,JW-2026-044,95,90,180,0.5,5,V. Selvam",
       "fields": [
         {
           "id": "f-004-1",
@@ -511,8 +526,77 @@
           "extractionNote": "PO number column is blank in production register row 14.",
           "verificationStatus": "needs_review",
           "updatedAt": "2026-11-18T17:10:00Z"
+        },
+        {
+          "id": "f-004-input",
+          "key": "inputQuantity",
+          "label": "Input Material Issued (kg)",
+          "originalValue": "95",
+          "sourceDocumentId": "DOC-2026-004",
+          "sourceSnippet": "Row 14, Col F: 95 kg",
+          "confidence": "high",
+          "verificationStatus": "ai_extracted",
+          "updatedAt": "2026-11-18T17:10:00Z"
+        },
+        {
+          "id": "f-004-3",
+          "key": "finishedOutputQuantity",
+          "label": "Finished Production Output (kg)",
+          "originalValue": "90",
+          "sourceDocumentId": "DOC-2026-004",
+          "sourceSnippet": "Row 14, Col G: 90 kg",
+          "confidence": "high",
+          "verificationStatus": "ai_extracted",
+          "updatedAt": "2026-11-18T17:10:00Z"
+        },
+        {
+          "id": "f-004-4",
+          "key": "finishedOutputCount",
+          "label": "Finished Piece Count",
+          "originalValue": "180 pcs",
+          "sourceDocumentId": "DOC-2026-004",
+          "sourceSnippet": "Row 14, Col H: 180 pcs",
+          "confidence": "high",
+          "verificationStatus": "ai_extracted",
+          "updatedAt": "2026-11-18T17:10:00Z"
+        },
+        {
+          "id": "f-004-unitwt",
+          "key": "nominalUnitWeight",
+          "label": "Nominal Unit Weight (kg/pc)",
+          "originalValue": "0.5",
+          "sourceDocumentId": "DOC-2026-004",
+          "sourceSnippet": "Row 14, Col I: 0.5 kg/pc",
+          "confidence": "high",
+          "verificationStatus": "ai_extracted",
+          "updatedAt": "2026-11-18T17:10:00Z"
+        },
+        {
+          "id": "f-004-bal",
+          "key": "processBalanceQuantity",
+          "label": "Process Balance (kg)",
+          "originalValue": "5",
+          "sourceDocumentId": "DOC-2026-004",
+          "sourceSnippet": "Row 14, Col J: 5 kg (pending supervisor reconciliation)",
+          "confidence": "high",
+          "verificationStatus": "ai_extracted",
+          "updatedAt": "2026-11-18T17:10:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "pending",
+      "inputQuantity": 95,
+      "inputUnit": "kg",
+      "finishedOutputQuantity": 90,
+      "finishedOutputUnit": "kg",
+      "finishedOutputCount": 180,
+      "finishedOutputCountUnit": "pcs",
+      "nominalUnitWeight": 0.5,
+      "processBalanceQuantity": 5,
+      "processBalanceUnit": "kg"
     },
     {
       "id": "DOC-2026-005",
@@ -534,7 +618,7 @@
       "materialDescription": "SS-304 Drive Shaft Assembly (176 pcs)",
       "quantity": 88,
       "unit": "kg",
-      "remarks": "4 pcs (approx 2 kg) retained as line-reference/sample pcs — pending confirmation note.",
+      "remarks": "4 pcs (approx 2 kg) retained pending rework clearance — confirmation note pending.",
       "fields": [
         {
           "id": "f-005-1",
@@ -591,7 +675,14 @@
           "verificationStatus": "ai_extracted",
           "updatedAt": "2026-11-21T15:20:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "pending",
+      "dispatchedCount": 176,
+      "dispatchedCountUnit": "pcs"
     },
     {
       "id": "DOC-2026-006",
@@ -636,7 +727,12 @@
           "verificationStatus": "confirmed",
           "updatedAt": "2026-10-08T11:00:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "verified_by_user"
     },
     {
       "id": "DOC-2026-007",
@@ -679,7 +775,14 @@
           "verificationStatus": "confirmed",
           "updatedAt": "2026-10-16T15:00:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "verified_by_user",
+      "inspectedWeight": 112,
+      "qcWeightUnit": "kg"
     },
     {
       "id": "DOC-2026-008",
@@ -721,7 +824,14 @@
           "verificationStatus": "confirmed",
           "updatedAt": "2026-10-18T17:00:00Z"
         }
-      ]
+      ],
+      "recordOrigin": "demo",
+      "uploadSource": "Preloaded demonstration dataset",
+      "uploadSessionId": "DEMO-SEED-2026",
+      "reconciliationStatus": "demo_historical",
+      "humanReviewStatus": "verified_by_user",
+      "dispatchedCount": 200,
+      "dispatchedCountUnit": "pcs"
     }
   ],
   "relationships": [
@@ -743,7 +853,8 @@
         "note": "Quantities match exactly between supplier invoice and goods receipt."
       },
       "reviewedBy": "Karthik Subramanian",
-      "reviewedAt": "2026-11-13T12:15:00Z"
+      "reviewedAt": "2026-11-13T12:15:00Z",
+      "scope": "demo"
     },
     {
       "id": "rel-014-2",
@@ -761,7 +872,8 @@
         "unit": "kg",
         "difference": -5,
         "note": "Difference of 5 kg detected. This does not indicate wastage or error on its own—it may reflect remaining stock held in stores."
-      }
+      },
+      "scope": "demo"
     },
     {
       "id": "rel-014-3",
@@ -770,16 +882,17 @@
       "targetDocumentId": "DOC-2026-004",
       "kind": "job_work_to_production",
       "title": "Job-Work Slip → Production Register",
-      "rationale": "Production register row cites input reference JW-2026-044 and batch code LOT-2026-014. Output recorded as 90 kg (180 pcs).",
+      "rationale": "Production register row cites input reference JW-2026-044 and batch code LOT-2026-014. Material issued (95 kg) matches production input (95 kg); internal process balance of 5 kg (95 kg input → 90 kg finished output / 180 pcs) is tracked separately pending supervisor reconciliation.",
       "origin": "ai",
       "status": "ai_suggested",
       "quantityDelta": {
         "fromValue": 95,
-        "toValue": 90,
+        "toValue": 95,
         "unit": "kg",
-        "difference": -5,
-        "note": "Difference of 5 kg between job-work issue and finished production weight. Please review and confirm reason (e.g., machining off-cuts or pending return)."
-      }
+        "difference": 0,
+        "note": "Material issued (95 kg) matches raw material input on Production Register (95 kg). Process balance of 5 kg pending supervisor reconciliation."
+      },
+      "scope": "demo"
     },
     {
       "id": "rel-014-4",
@@ -789,7 +902,8 @@
       "title": "Production Register → Quality Inspection Report",
       "rationale": "No quality inspection report linked to LOT-2026-014 was found among uploaded records.",
       "origin": "deterministic",
-      "status": "missing_evidence"
+      "status": "missing_evidence",
+      "scope": "demo"
     },
     {
       "id": "rel-014-5",
@@ -798,7 +912,7 @@
       "targetDocumentId": "DOC-2026-005",
       "kind": "production_to_delivery",
       "title": "Production Register → Delivery Challan",
-      "rationale": "Matching batch reference LOT-2026-014 and product description (SS-304 Drive Shaft Assembly). Dispatched weight is 88 kg (176 pcs) vs 90 kg (180 pcs) finished.",
+      "rationale": "Matching batch reference LOT-2026-014 and product description (SS-304 Drive Shaft Assembly). Compares finished output (90 kg / 180 pcs) against dispatched quantity (88 kg / 176 pcs).",
       "origin": "ai",
       "status": "pending_review",
       "quantityDelta": {
@@ -806,7 +920,15 @@
         "toValue": 88,
         "unit": "kg",
         "difference": -2,
-        "note": "Difference of 2 kg (4 pcs) between finished register and delivery challan. Confirm whether pieces were retained for inspection or future dispatch."
+        "note": "Difference of 2 kg (4 pcs) between finished production output (90 kg) and delivery challan (88 kg). Noted as retained pending rework clearance — review manually."
+      },
+      "scope": "demo",
+      "pieceCountDelta": {
+        "fromValue": 180,
+        "toValue": 176,
+        "unit": "pcs",
+        "difference": -4,
+        "note": "Difference of 4 pcs between finished units (180 pcs) and dispatched units (176 pcs). Retained pending rework clearance."
       }
     },
     {
@@ -820,7 +942,8 @@
       "origin": "user",
       "status": "verified_by_user",
       "reviewedBy": "Karthik Subramanian",
-      "reviewedAt": "2026-10-16T16:00:00Z"
+      "reviewedAt": "2026-10-16T16:00:00Z",
+      "scope": "demo"
     },
     {
       "id": "rel-011-2",
@@ -840,7 +963,8 @@
         "note": "Exact weight match verified."
       },
       "reviewedBy": "Karthik Subramanian",
-      "reviewedAt": "2026-10-18T17:15:00Z"
+      "reviewedAt": "2026-10-18T17:15:00Z",
+      "scope": "demo"
     }
   ],
   "findings": [
@@ -850,52 +974,70 @@
       "severity": "alert",
       "type": "missing_supporting_record",
       "title": "Quality inspection report not found",
-      "description": "Quality inspection report not found in the uploaded records for LOT-2026-014. Upload the inspection sheet before sharing a final buyer evidence pack.",
+      "description": "Quality inspection report not found in the historical demonstration records for LOT-2026-014. Upload the inspection sheet to close this gap.",
       "sourceDocumentIds": [],
       "metricLabel": "Missing QC",
-      "detectedBy": "deterministic"
+      "detectedBy": "deterministic",
+      "scope": "demo"
     },
     {
-      "id": "det-qty-batch-014-2",
-      "batchId": "batch-014",
+      "id": "det-batch-014-qty-2",
       "severity": "warning",
       "type": "quantity_difference",
       "title": "Quantity difference: Goods Receipt Note to Job-Work Slip",
-      "description": "Recorded quantity changed from 100 kg (GRN-2026-089) to 95 kg (JW-2026-044). Difference of 5 kg. Review manually — LotLink AI does not assume wastage, defect, or loss.",
+      "description": "Difference of 5 kg between goods receipt note (100 kg) and job-work slip (95 kg). Material noted as retained in stores pending verification.",
       "sourceDocumentIds": [
         "DOC-2026-002",
         "DOC-2026-003"
       ],
       "metricLabel": "-5 kg",
-      "detectedBy": "deterministic"
+      "batchId": "batch-014",
+      "detectedBy": "deterministic",
+      "scope": "demo"
     },
     {
-      "id": "det-qty-batch-014-3",
-      "batchId": "batch-014",
-      "severity": "warning",
-      "type": "quantity_difference",
-      "title": "Quantity difference: Job-Work Slip to Production Register",
-      "description": "Recorded quantity changed from 95 kg (JW-2026-044) to 90 kg (PR-2026-112). Difference of 5 kg. Review manually — LotLink AI does not assume wastage, defect, or loss.",
+      "id": "det-batch-014-procbal-3",
+      "severity": "info",
+      "type": "process_balance",
+      "title": "Production process balance: PR-2026-112",
+      "description": "Process balance of 5 kg (95 kg input → 90 kg finished output). Pending supervisor reconciliation — LotLink AI does not classify this as wastage, scrap, or defect.",
       "sourceDocumentIds": [
-        "DOC-2026-003",
         "DOC-2026-004"
       ],
-      "metricLabel": "-5 kg",
-      "detectedBy": "deterministic"
+      "metricLabel": "5 kg balance",
+      "batchId": "batch-014",
+      "detectedBy": "deterministic",
+      "scope": "demo"
     },
     {
-      "id": "det-qty-batch-014-5",
-      "batchId": "batch-014",
+      "id": "det-batch-014-qty-5",
       "severity": "warning",
       "type": "quantity_difference",
       "title": "Quantity difference: Production Register to Delivery Challan",
-      "description": "Recorded quantity changed from 90 kg (PR-2026-112) to 88 kg (DC-2026-207). Difference of 2 kg. Review manually — LotLink AI does not assume wastage, defect, or loss.",
+      "description": "Difference of 2 kg between finished production output (90 kg) and dispatched quantity (88 kg). Pending rework clearance noted on source record.",
       "sourceDocumentIds": [
         "DOC-2026-004",
         "DOC-2026-005"
       ],
       "metricLabel": "-2 kg",
-      "detectedBy": "deterministic"
+      "batchId": "batch-014",
+      "detectedBy": "deterministic",
+      "scope": "demo"
+    },
+    {
+      "id": "det-batch-014-pcs-5",
+      "severity": "warning",
+      "type": "piece_count_difference",
+      "title": "Piece count difference: Production Register to Delivery Challan",
+      "description": "Piece count difference: 180 pcs finished → 176 pcs dispatched (-4 pcs). Pending rework clearance noted on source record.",
+      "sourceDocumentIds": [
+        "DOC-2026-004",
+        "DOC-2026-005"
+      ],
+      "metricLabel": "-4 pcs",
+      "batchId": "batch-014",
+      "detectedBy": "deterministic",
+      "scope": "demo"
     },
     {
       "id": "det-ref-DOC-2026-004-po",
@@ -908,21 +1050,23 @@
         "DOC-2026-004"
       ],
       "metricLabel": "Missing PO",
-      "detectedBy": "deterministic"
+      "detectedBy": "deterministic",
+      "scope": "demo"
     },
     {
-      "id": "det-qty-batch-011-4",
-      "batchId": "batch-011",
+      "id": "det-batch-011-qcwt-4",
       "severity": "warning",
       "type": "quantity_difference",
-      "title": "Quantity difference: Supplier Invoice to Quality Inspection",
-      "description": "Recorded quantity changed from 120 kg (INV/PAE/2026-291) to 112 kg (QC-2026-063). Difference of 8 kg. Review manually — LotLink AI does not assume wastage, defect, or loss.",
+      "title": "Quantity difference: Production Register to Quality Inspection (Presented)",
+      "description": "Weight difference of 8 kg between finished production output (120 kg) and QC quantity presented (112 kg).",
       "sourceDocumentIds": [
         "DOC-2026-006",
         "DOC-2026-007"
       ],
       "metricLabel": "-8 kg",
-      "detectedBy": "deterministic"
+      "batchId": "batch-011",
+      "detectedBy": "deterministic",
+      "scope": "demo"
     }
   ],
   "reports": [
@@ -1006,5 +1150,7 @@
     "defaultIncludeFinancialsInShare": false,
     "defaultIncludeAiNotesInShare": true,
     "requireConfirmBeforeVerify": true
-  }
+  },
+  "reconciliationRuns": [],
+  "activeUploadSessions": {}
 }

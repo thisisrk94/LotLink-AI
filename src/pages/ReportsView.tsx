@@ -13,10 +13,13 @@ import type { EvidenceReport, WorkspaceState } from '../../server/types.ts';
 import { api, ApiError } from '../utils/api.ts';
 import {
   computeClientQuantityChain,
+  computeVerificationSummary,
   formatDate,
   getDocumentCategoryLabel,
+  isCompletedDoc,
+  isDemoDoc,
 } from '../utils/reconcileClient.ts';
-import { downloadEvidenceReportPdf } from '../utils/pdfReport.ts';
+import { downloadEvidenceReportPdf, finalizeSummaryNarrative } from '../utils/pdfReport.ts';
 
 interface Props {
   workspace: WorkspaceState;
@@ -113,14 +116,28 @@ export function ReportsView({ workspace, geminiConfigured, onWorkspaceChange, on
     return <div className="p-8 text-sm text-slate-500">Create a production batch first to generate evidence reports.</div>;
   }
 
-  const chain = computeClientQuantityChain(batch, workspace.documents);
-  const batchDocs = workspace.documents.filter((d) => batch.documentIds.includes(d.id) || d.batchId === batch.id);
-  const batchFindings = workspace.findings.filter((f) => f.batchId === batch.id);
-  const batchRels = workspace.relationships.filter((r) => r.batchId === batch.id && r.status !== 'dismissed');
-  const verifiedCount = batchRels.filter((r) => r.status === 'verified_by_user').length;
-  const pendingCount = batchRels.filter((r) => r.status === 'ai_suggested' || r.status === 'pending_review').length;
-  const missingCount = batchFindings.filter((f) => f.type === 'missing_supporting_record').length;
-  const activeSummary = draftSummary || report?.aiSummary || '';
+  const allBatchDocs = workspace.documents.filter((d) => batch.documentIds.includes(d.id) || d.batchId === batch.id);
+  const completedLiveDocs = allBatchDocs.filter(isCompletedDoc);
+  const reportScope: 'live' | 'demo' = completedLiveDocs.length > 0 ? 'live' : 'demo';
+  const batchDocs =
+    reportScope === 'live' ? completedLiveDocs : allBatchDocs.filter(isDemoDoc);
+  const latestActiveLiveRun =
+    reportScope === 'live'
+      ? (workspace.reconciliationRuns || []).find((r) => r.batchId === batch.id && !r.isSuperseded)
+      : undefined;
+  const chain = computeClientQuantityChain(batch, batchDocs, reportScope);
+  const batchFindings = workspace.findings.filter((f) => {
+    if (f.batchId !== batch.id || (f.scope || 'demo') !== reportScope) return false;
+    if (reportScope === 'live' && latestActiveLiveRun && f.reconciliationRunId) {
+      return f.reconciliationRunId === latestActiveLiveRun.id;
+    }
+    return true;
+  });
+  const batchRels = workspace.relationships.filter(
+    (r) => r.batchId === batch.id && r.status !== 'dismissed' && (r.scope || 'demo') === reportScope
+  );
+  const summaryCounts = computeVerificationSummary(batchRels, batchFindings);
+  const activeSummary = finalizeSummaryNarrative(draftSummary || report?.aiSummary || '');
 
   return (
     <div className="space-y-6">
@@ -242,24 +259,52 @@ export function ReportsView({ workspace, geminiConfigured, onWorkspaceChange, on
             </section>
 
             {/* Verification Summary Strip */}
-            <section className="grid grid-cols-2 sm:grid-cols-4 gap-3 pb-5 border-b border-slate-200">
-              <div className="bg-slate-50 rounded-md p-3">
-                <p className="text-slate-500 text-[11px]">User-verified links</p>
-                <p className="font-mono text-lg font-semibold text-emerald-700 tabular-nums mt-0.5">{verifiedCount}</p>
+            <section className="space-y-3 pb-5 border-b border-slate-200">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="bg-slate-50 rounded-md p-3">
+                  <p className="text-slate-500 text-[11px]">User-verified links</p>
+                  <p className="font-mono text-lg font-semibold text-emerald-700 tabular-nums mt-0.5">{summaryCounts.verifiedCount}</p>
+                </div>
+                <div className="bg-slate-50 rounded-md p-3">
+                  <p className="text-slate-500 text-[11px]">AI-suggested / pending</p>
+                  <p className="font-mono text-lg font-semibold text-sky-700 tabular-nums mt-0.5">{summaryCounts.pendingCount}</p>
+                </div>
+                <div className="bg-slate-50 rounded-md p-3">
+                  <p className="text-slate-500 text-[11px]">Missing evidence</p>
+                  <p className="font-mono text-lg font-semibold text-rose-700 tabular-nums mt-0.5">{summaryCounts.missingCount}</p>
+                </div>
+                <div className="bg-slate-50 rounded-md p-3">
+                  <p className="text-slate-500 text-[11px]">Unresolved discrepancies</p>
+                  <p className="font-mono text-lg font-semibold text-amber-700 tabular-nums mt-0.5">
+                    {summaryCounts.discrepancyCount}
+                  </p>
+                </div>
               </div>
-              <div className="bg-slate-50 rounded-md p-3">
-                <p className="text-slate-500 text-[11px]">AI-suggested / pending</p>
-                <p className="font-mono text-lg font-semibold text-sky-700 tabular-nums mt-0.5">{pendingCount}</p>
-              </div>
-              <div className="bg-slate-50 rounded-md p-3">
-                <p className="text-slate-500 text-[11px]">Missing evidence</p>
-                <p className="font-mono text-lg font-semibold text-rose-700 tabular-nums mt-0.5">{missingCount}</p>
-              </div>
-              <div className="bg-slate-50 rounded-md p-3">
-                <p className="text-slate-500 text-[11px]">Open discrepancies</p>
-                <p className="font-mono text-lg font-semibold text-amber-700 tabular-nums mt-0.5">
-                  {batchFindings.filter((f) => f.type !== 'missing_supporting_record').length}
-                </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="bg-slate-50 rounded-md p-2.5 border border-slate-100">
+                  <p className="text-slate-500 text-[10px]">Potential duplicate alerts</p>
+                  <p className="font-mono text-sm font-semibold text-amber-800 tabular-nums mt-0.5">
+                    {summaryCounts.duplicateAlertCount}
+                  </p>
+                </div>
+                <div className="bg-slate-50 rounded-md p-2.5 border border-slate-100">
+                  <p className="text-slate-500 text-[10px]">Open actionable findings</p>
+                  <p className="font-mono text-sm font-semibold text-slate-900 tabular-nums mt-0.5">
+                    {summaryCounts.openActionableCount}
+                  </p>
+                </div>
+                <div className="bg-slate-50 rounded-md p-2.5 border border-slate-100">
+                  <p className="text-slate-500 text-[10px]">Informational notes</p>
+                  <p className="font-mono text-sm font-semibold text-sky-800 tabular-nums mt-0.5">
+                    {summaryCounts.informationalCount}
+                  </p>
+                </div>
+                <div className="bg-slate-50 rounded-md p-2.5 border border-slate-100">
+                  <p className="text-slate-500 text-[10px]">Total findings listed</p>
+                  <p className="font-mono text-sm font-semibold text-slate-900 tabular-nums mt-0.5">
+                    {summaryCounts.totalFindingsCount}
+                  </p>
+                </div>
               </div>
             </section>
 
@@ -298,17 +343,93 @@ export function ReportsView({ workspace, geminiConfigured, onWorkspaceChange, on
                   <tbody className="divide-y divide-slate-100">
                     {chain.map((step) => (
                       <tr key={step.stage}>
-                        <td className="py-2 px-3 font-medium text-slate-900">{step.stage}</td>
+                        <td className="py-2 px-3 font-medium text-slate-900">
+                          {step.stage}
+                          {step.comparisonLabel && (
+                            <span className="block text-[10px] font-normal text-slate-500">{step.comparisonLabel}</span>
+                          )}
+                        </td>
                         <td className="py-2 px-3 font-mono text-slate-600">{step.documentNumber || 'Missing'}</td>
                         <td className="py-2 px-3 font-mono text-right tabular-nums">
-                          {step.quantity !== null ? `${step.quantity} ${step.unit}` : '—'}
+                          {step.status === 'missing' ? (
+                            '—'
+                          ) : step.stage === 'Production Register' ? (
+                            <>
+                              <span className="block text-slate-900">
+                                {step.finishedOutputQuantity !== null && step.finishedOutputQuantity !== undefined
+                                  ? `${step.finishedOutputQuantity} ${step.finishedOutputUnit || step.unit} output`
+                                  : 'Review output'}
+                                {step.pieceCount !== null && step.pieceCount !== undefined
+                                  ? ` (${step.pieceCount} ${step.pieceCountUnit || 'pcs'})`
+                                  : ''}
+                              </span>
+                              <span className="block text-[10px] text-slate-500">
+                                Input: {step.inputQuantity ?? '—'} {step.inputUnit || step.unit}
+                                {typeof step.processBalanceQuantity === 'number' && step.processBalanceQuantity !== 0
+                                  ? ` · Bal: ${step.processBalanceQuantity} ${step.processBalanceUnit || step.unit}`
+                                  : ''}
+                              </span>
+                            </>
+                          ) : step.stage === 'Quality Inspection' ? (
+                            <div className="space-y-0.5">
+                              <span className="block text-slate-900">
+                                Pres: {step.inspectedCount ?? step.pieceCount ?? '—'} {step.qcCountUnit || 'pcs'}
+                                {typeof step.inspectedWeight === 'number'
+                                  ? ` (${step.inspectedWeight} ${step.qcWeightUnit || step.unit}${step.qcWeightIsNominal ? ' nom.' : ''})`
+                                  : ''}
+                              </span>
+                              {typeof step.acceptedCount === 'number' && (
+                                <span className="block text-[10px] text-emerald-700">
+                                  Acc: {step.acceptedCount} {step.qcCountUnit || 'pcs'}
+                                  {typeof step.acceptedWeight === 'number'
+                                    ? ` (${step.acceptedWeight} ${step.qcWeightUnit || step.unit}${step.qcWeightIsNominal ? ' nom.' : ''})`
+                                    : ''}
+                                </span>
+                              )}
+                              {typeof step.heldCount === 'number' && step.heldCount > 0 && (
+                                <span className="block text-[10px] text-sky-800">
+                                  Held: {step.heldCount} {step.qcCountUnit || 'pcs'}
+                                  {typeof step.heldWeight === 'number'
+                                    ? ` (${step.heldWeight} ${step.qcWeightUnit || step.unit}${step.qcWeightIsNominal ? ' nom.' : ''})`
+                                    : ''}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <>
+                              <span>{step.quantity !== null ? `${step.quantity} ${step.unit}` : '—'}</span>
+                              {step.pieceCount !== null && step.pieceCount !== undefined && (
+                                <span className="block text-[10px] text-slate-500">
+                                  {step.pieceCount} {step.pieceCountUnit || 'pcs'}
+                                </span>
+                              )}
+                            </>
+                          )}
                         </td>
-                        <td className={`py-2 px-3 font-mono text-right tabular-nums ${step.status === 'difference' ? 'text-amber-700 font-semibold' : step.status === 'missing' ? 'text-rose-700' : 'text-slate-500'}`}>
+                        <td className={`py-2 px-3 font-mono text-right tabular-nums ${step.explainedByQcHeld ? 'text-sky-800' : step.status === 'difference' || step.status === 'needs_review' ? 'text-amber-700 font-semibold' : step.status === 'missing' ? 'text-rose-700' : 'text-slate-500'}`}>
                           {step.status === 'missing'
                             ? 'Missing'
-                            : typeof step.deltaFromPrevious === 'number' && step.deltaFromPrevious !== 0
-                              ? `${step.deltaFromPrevious > 0 ? '+' : ''}${step.deltaFromPrevious} ${step.unit}`
-                              : '—'}
+                            : step.status === 'needs_review'
+                              ? 'Review'
+                              : (
+                                <>
+                                  {step.stage === 'Delivery Challan' && step.qcAcceptedToDeliveryWeightDelta === 0 && (
+                                    <span className="block text-[10px] text-emerald-700 font-medium">
+                                      0 {step.unit} vs QC acc.
+                                    </span>
+                                  )}
+                                  {typeof step.deltaFromPrevious === 'number' && step.deltaFromPrevious !== 0
+                                    ? `${step.deltaFromPrevious > 0 ? '+' : ''}${step.deltaFromPrevious} ${step.unit}${step.explainedByQcHeld ? ' (QC held)' : ''}`
+                                    : '0 ' + step.unit}
+                                  {typeof step.pieceCountDeltaFromPrevious === 'number' && step.pieceCountDeltaFromPrevious !== 0 && (
+                                    <span className="block text-[10px]">
+                                      {step.pieceCountDeltaFromPrevious > 0 ? '+' : ''}
+                                      {step.pieceCountDeltaFromPrevious} {step.pieceCountUnit || 'pcs'}
+                                      {step.stage === 'Delivery Challan' ? ' vs Prod' : ''}
+                                    </span>
+                                  )}
+                                </>
+                              )}
                         </td>
                       </tr>
                     ))}
@@ -333,19 +454,43 @@ export function ReportsView({ workspace, geminiConfigured, onWorkspaceChange, on
               </ul>
             </section>
 
-            {/* Open Discrepancies & Missing Evidence */}
+            {/* Open Discrepancies, Explanatory Notes & Missing Evidence */}
             <section className="space-y-2">
-              <h3 className="text-xs font-semibold text-slate-900">Missing evidence & unresolved discrepancies</h3>
+              <h3 className="text-xs font-semibold text-slate-900">
+                Missing evidence, findings &amp; explanatory notes ({batchFindings.length})
+              </h3>
               {batchFindings.length === 0 ? (
                 <p className="text-emerald-700 font-medium">No missing records or unresolved discrepancies flagged.</p>
               ) : (
                 <ul className="space-y-2">
-                  {batchFindings.map((f) => (
-                    <li key={f.id} className="p-3 rounded-md bg-slate-50 border border-slate-200">
-                      <span className="font-semibold text-slate-900 block">{f.title}</span>
-                      <span className="text-slate-600 mt-0.5 block">{f.description}</span>
-                    </li>
-                  ))}
+                  {batchFindings.map((f) => {
+                    const tag =
+                      f.type === 'missing_supporting_record'
+                        ? { label: 'Missing evidence', cls: 'text-rose-700' }
+                        : f.type === 'duplicate_document_number'
+                          ? { label: 'Duplicate alert', cls: 'text-amber-800' }
+                          : f.severity === 'info'
+                            ? { label: 'Informational', cls: 'text-sky-700' }
+                            : { label: 'Discrepancy', cls: 'text-amber-700' };
+                    return (
+                      <li
+                        key={f.id}
+                        className={`p-3 rounded-md border ${
+                          f.severity === 'info'
+                            ? 'bg-sky-50/70 border-sky-200'
+                            : 'bg-slate-50 border-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-semibold text-slate-900 block">{f.title}</span>
+                          <span className={`text-[10px] font-medium whitespace-nowrap shrink-0 ${tag.cls}`}>
+                            {tag.label}
+                          </span>
+                        </div>
+                        <span className="text-slate-600 mt-0.5 block">{f.description}</span>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </section>

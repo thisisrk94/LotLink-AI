@@ -1,26 +1,44 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Archive,
   Check,
+  CheckCircle2,
+  Clock,
   Edit3,
   FileUp,
+  GitCompare,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Trash2,
   X,
+  XCircle,
 } from 'lucide-react';
 import type { DocumentCategory, DocumentRecord, WorkspaceState } from '../../server/types.ts';
 import { api, ApiError } from '../utils/api.ts';
+import { saveDocumentFileBlob } from '../storage/localDb.ts';
 import {
   formatBytes,
   formatDate,
+  formatDateTime,
   getDocumentCategoryLabel,
+  getSegregationCounts,
+  isCompletedDoc,
+  isDemoDoc,
+  isPendingDoc,
   readFileAsDataUrl,
 } from '../utils/reconcileClient.ts';
 import { DocumentSheetPreview } from '../components/DocumentSheetPreview.tsx';
-import { DocStatusLabel, FieldStatusLabel } from '../components/StatusText.tsx';
+import {
+  DocStatusLabel,
+  FieldStatusLabel,
+  HumanReviewStatusLabel,
+  ReconciliationStatusLabel,
+  RecordOriginLabel,
+} from '../components/StatusText.tsx';
 
 interface Props {
   workspace: WorkspaceState;
@@ -60,24 +78,45 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
   const [editingValue, setEditingValue] = useState<string>('');
   const [highlightKey, setHighlightKey] = useState<string | undefined>(undefined);
 
+  const segCounts = useMemo(() => getSegregationCounts(workspace.documents), [workspace.documents]);
+  const [lifecycleTab, setLifecycleTab] = useState<'pending' | 'completed' | 'demo'>(() => {
+    if (initialSelectedDocId) {
+      const target = workspace.documents.find((d) => d.id === initialSelectedDocId);
+      if (target) {
+        if (isPendingDoc(target)) return 'pending';
+        if (isCompletedDoc(target)) return 'completed';
+        return 'demo';
+      }
+    }
+    return workspace.documents.some(isPendingDoc) ? 'pending' : 'demo';
+  });
+  const [uploadSource, setUploadSource] = useState<string>('Web upload');
+  const [reconciling, setReconciling] = useState<boolean>(false);
+
+  const tabDocs = useMemo(() => {
+    if (lifecycleTab === 'pending') return workspace.documents.filter(isPendingDoc);
+    if (lifecycleTab === 'completed') return workspace.documents.filter(isCompletedDoc);
+    return workspace.documents.filter(isDemoDoc);
+  }, [workspace.documents, lifecycleTab]);
+
   const filteredDocs = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return workspace.documents.filter((doc) => {
+    return tabDocs.filter((doc) => {
       if (filter === 'needs_review' && doc.processingStatus !== 'needs_review' && doc.processingStatus !== 'extracted') {
         return false;
       }
-      if (filter === 'verified' && doc.processingStatus !== 'verified') return false;
+      if (filter === 'verified' && doc.processingStatus !== 'verified' && doc.humanReviewStatus !== 'verified_by_user') return false;
       if (filter === 'unassigned' && Boolean(doc.batchId)) return false;
       if (q) {
-        const hay = `${doc.fileName} ${doc.documentNumber || ''} ${doc.partyName || ''} ${doc.materialDescription || ''} ${doc.id}`.toLowerCase();
+        const hay = `${doc.fileName} ${doc.documentNumber || ''} ${doc.partyName || ''} ${doc.materialDescription || ''} ${doc.id} ${doc.uploadSessionId || ''} ${doc.uploadSource || ''}`.toLowerCase();
         return hay.includes(q);
       }
       return true;
     });
-  }, [workspace.documents, filter, search]);
+  }, [tabDocs, filter, search]);
 
   const selectedDoc: DocumentRecord | undefined =
-    workspace.documents.find((d) => d.id === selectedDocId) || filteredDocs[0];
+    filteredDocs.find((d) => d.id === selectedDocId) || filteredDocs[0];
 
   const handleFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
@@ -106,15 +145,30 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
           fileSizeBytes: file.size,
           dataUrl,
           batchId: uploadBatchId || undefined,
+          uploadSource,
         });
+        // Persist original binary File as a Blob directly in IndexedDB (even for files > 4 MB)
+        try {
+          await saveDocumentFileBlob(res.document.id, file, {
+            fileName: file.name,
+            mimeType,
+            fileSizeBytes: file.size,
+          });
+        } catch (storageErr) {
+          setBannerMessage({
+            type: 'error',
+            text: `Uploaded ${file.name}, but could not save binary file locally: ${storageErr instanceof Error ? storageErr.message : 'storage error'}.`,
+          });
+        }
         onWorkspaceChange(res.workspace);
         lastDocId = res.document.id;
         uploadedCount++;
       }
+      setLifecycleTab('pending');
       if (lastDocId) setSelectedDocId(lastDocId);
       setBannerMessage({
         type: 'success',
-        text: `Uploaded ${uploadedCount} document${uploadedCount === 1 ? '' : 's'}. Click "Process with Gemini AI" to extract structured fields.`,
+        text: `Uploaded ${uploadedCount} document${uploadedCount === 1 ? '' : 's'} into Pending Reconciliation (${uploadSource}). Click "Process with Gemini AI" to extract fields or "Run Reconciliation" when ready.`,
       });
     } catch (err) {
       setBannerMessage({
@@ -200,6 +254,69 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
     }
   };
 
+  const handleRunPendingReconciliation = async (batchIdOverride?: string) => {
+    const targetBatchId = batchIdOverride || selectedDoc?.batchId || uploadBatchId;
+    if (!targetBatchId) {
+      setBannerMessage({ type: 'info', text: 'Assign pending documents to a production batch before running reconciliation.' });
+      return;
+    }
+    setReconciling(true);
+    setBannerMessage(null);
+    try {
+      const res = await api.runScopedReconciliation({ batchId: targetBatchId, includeAiExplanation: true });
+      onWorkspaceChange(res.workspace);
+      if (res.skipped) {
+        setBannerMessage({ type: 'info', text: res.reason || 'No pending newly uploaded documents found for this batch.' });
+      } else if (res.skippedDuplicate) {
+        setBannerMessage({
+          type: 'info',
+          text: `Skipped duplicate run — upload session already reconciled (${res.run?.id}). No duplicate findings created.`,
+        });
+      } else if (res.run) {
+        setLifecycleTab('completed');
+        if (res.run.documentIds[0]) setSelectedDocId(res.run.documentIds[0]);
+        setBannerMessage({
+          type: 'success',
+          text: `Reconciliation completed (${res.run.id}): ${res.run.documentIds.length} doc${res.run.documentIds.length === 1 ? '' : 's'} processed, ${res.run.discrepancyCount} finding${res.run.discrepancyCount === 1 ? '' : 's'}. Records remain awaiting human verification.`,
+        });
+      }
+    } catch (err) {
+      setBannerMessage({ type: 'error', text: err instanceof Error ? err.message : 'Reconciliation failed.' });
+    } finally {
+      setReconciling(false);
+    }
+  };
+
+  const handleVerifyDocument = async (doc: DocumentRecord, action: 'verify' | 'reject') => {
+    try {
+      const res = await api.verifyDocument(doc.id, action);
+      onWorkspaceChange(res.workspace);
+      setBannerMessage({
+        type: 'success',
+        text: action === 'verify'
+          ? `Marked ${doc.fileName} as Verified by user.`
+          : `Marked ${doc.fileName} as Rejected by user for follow-up.`,
+      });
+    } catch (err) {
+      setBannerMessage({ type: 'error', text: err instanceof Error ? err.message : 'Verification update failed.' });
+    }
+  };
+
+  const handleReopenDocument = async (doc: DocumentRecord) => {
+    try {
+      const res = await api.reopenDocumentReconciliation(doc.id);
+      onWorkspaceChange(res.workspace);
+      setLifecycleTab('pending');
+      setSelectedDocId(doc.id);
+      setBannerMessage({
+        type: 'info',
+        text: `Moved ${doc.fileName} back to Pending Reconciliation (session ${res.document.uploadSessionId}).`,
+      });
+    } catch (err) {
+      setBannerMessage({ type: 'error', text: err instanceof Error ? err.message : 'Unable to reopen document.' });
+    }
+  };
+
   return (
     <div className="space-y-5">
       {/* Header */}
@@ -213,7 +330,18 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
             Upload invoices, GRNs, job-work slips, WhatsApp photos, spreadsheets, or challans. Uncertain fields are always flagged for manual verification.
           </p>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <select
+            value={uploadSource}
+            onChange={(e) => setUploadSource(e.target.value)}
+            className="text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600"
+            aria-label="Upload source"
+          >
+            <option value="Web upload">Source: Web upload</option>
+            <option value="WhatsApp photo upload">Source: WhatsApp photo</option>
+            <option value="Scanner / PDF import">Source: Scanner / PDF</option>
+            <option value="Spreadsheet import">Source: Spreadsheet</option>
+          </select>
           <select
             value={uploadBatchId}
             onChange={(e) => setUploadBatchId(e.target.value)}
@@ -306,6 +434,89 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
         </div>
       )}
 
+      {/* Three-Category Controlled Document Segregation Tabs */}
+      <div className="bg-white border border-slate-200 rounded-lg p-1.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1" role="tablist" aria-label="Document lifecycle categories">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={lifecycleTab === 'pending'}
+            onClick={() => setLifecycleTab('pending')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              lifecycleTab === 'pending'
+                ? 'bg-amber-50 text-amber-900 border border-amber-200'
+                : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+            }`}
+          >
+            <Clock className="h-3.5 w-3.5 text-amber-600" />
+            Pending Reconciliation
+            <span className="font-mono tabular-nums text-[11px] font-semibold">{segCounts.pending}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={lifecycleTab === 'completed'}
+            onClick={() => setLifecycleTab('completed')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              lifecycleTab === 'completed'
+                ? 'bg-teal-50 text-teal-900 border border-teal-200'
+                : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+            }`}
+          >
+            <GitCompare className="h-3.5 w-3.5 text-teal-700" />
+            Reconciliation Completed
+            <span className="font-mono tabular-nums text-[11px] font-semibold">{segCounts.completed}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={lifecycleTab === 'demo'}
+            onClick={() => setLifecycleTab('demo')}
+            className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+              lifecycleTab === 'demo'
+                ? 'bg-slate-100 text-slate-900 border border-slate-300'
+                : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+            }`}
+          >
+            <Archive className="h-3.5 w-3.5 text-slate-500" />
+            Demo &amp; Historical Documents
+            <span className="font-mono tabular-nums text-[11px] font-semibold">{segCounts.demo}</span>
+          </button>
+        </div>
+
+        {lifecycleTab === 'pending' && segCounts.pending > 0 && (
+          <button
+            type="button"
+            disabled={reconciling}
+            onClick={() => void handleRunPendingReconciliation()}
+            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0"
+          >
+            {reconciling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <GitCompare className="h-3.5 w-3.5" />}
+            Run Reconciliation
+          </button>
+        )}
+      </div>
+
+      {lifecycleTab === 'demo' && (
+        <div className="px-4 py-2.5 rounded-lg border border-slate-200 bg-slate-100 text-xs text-slate-700 flex items-center justify-between gap-3">
+          <span>
+            <strong className="font-semibold text-slate-900">DEMONSTRATION DATA</strong> — Preloaded historical sample records are preserved untouched and excluded from new-upload reconciliation runs by default.
+          </span>
+        </div>
+      )}
+
+      {lifecycleTab === 'pending' && (
+        <div className="px-4 py-2.5 rounded-lg border border-amber-200 bg-amber-50/70 text-xs text-amber-900">
+          Newly uploaded documents stay isolated here until you click <strong>Run Reconciliation</strong>. Demo records will never contaminate live reconciliation runs.
+        </div>
+      )}
+
+      {lifecycleTab === 'completed' && (
+        <div className="px-4 py-2.5 rounded-lg border border-teal-200 bg-teal-50/60 text-xs text-teal-900">
+          Reconciliation completion does <strong>not</strong> mean final approval. Review each record below and explicitly Verify or Reject.
+        </div>
+      )}
+
       {/* Main Split Workspace: Document Queue (Left) + Preview & Editable Extraction (Right) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         {/* Left: Document List */}
@@ -347,7 +558,11 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
           <ul className="divide-y divide-slate-100 max-h-[640px] overflow-y-auto">
             {filteredDocs.length === 0 ? (
               <li className="px-4 py-10 text-center text-xs text-slate-500">
-                No documents match this filter.
+                {lifecycleTab === 'pending'
+                  ? 'No newly uploaded documents are awaiting reconciliation.'
+                  : lifecycleTab === 'completed'
+                    ? 'No newly uploaded documents have completed reconciliation yet.'
+                    : 'No demonstration documents match this filter.'}
               </li>
             ) : (
               filteredDocs.map((doc) => {
@@ -368,19 +583,33 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
                     >
                       <div className="flex items-start justify-between gap-2">
                         <span className={`text-xs font-semibold truncate ${isActive ? 'text-teal-900' : 'text-slate-900'}`}>
-                          {doc.documentNumber || doc.fileName}
+                          {doc.fileName}
                         </span>
                         <DocStatusLabel status={doc.processingStatus} />
                       </div>
                       <p className="text-[11px] text-slate-600 mt-1 truncate">
-                        {getDocumentCategoryLabel(doc.category)} · {doc.partyName || doc.fileName}
+                        {getDocumentCategoryLabel(doc.category)}
+                        {doc.documentNumber ? ` · ${doc.documentNumber}` : ''}
                       </p>
-                      <div className="flex items-center justify-between gap-2 mt-1.5 text-[11px] text-slate-500">
-                        <span className="font-mono tabular-nums">
-                          {batch ? batch.batchCode : 'Unassigned'}
-                        </span>
-                        <span className="tabular-nums">{formatDate(doc.documentDate || doc.uploadedAt)}</span>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[10px] text-slate-500 font-mono tabular-nums">
+                        <span>{doc.id}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{batch ? batch.batchCode : 'Unassigned'}</span>
+                        <span aria-hidden="true">·</span>
+                        <span>{formatDateTime(doc.uploadedAt)}</span>
                       </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5 text-[11px]">
+                        <ReconciliationStatusLabel status={doc.reconciliationStatus} />
+                        <span className="text-[10px] text-slate-500 truncate">{doc.uploadSource || (isDemoDoc(doc) ? 'Demo dataset' : 'Web upload')}</span>
+                      </div>
+                      {!isDemoDoc(doc) && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 mt-1 pt-1 border-t border-slate-100 text-[10px] text-slate-500">
+                          <HumanReviewStatusLabel status={doc.humanReviewStatus} />
+                          {doc.uploadSessionId && (
+                            <span className="font-mono truncate">{doc.uploadSessionId}</span>
+                          )}
+                        </div>
+                      )}
                     </button>
                   </li>
                 );
@@ -405,29 +634,57 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
                 <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 pb-4 border-b border-slate-100">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                      <RecordOriginLabel origin={selectedDoc.recordOrigin} isDemo={selectedDoc.isDemo} />
+                      <span aria-hidden="true">·</span>
                       <span className="font-mono">{selectedDoc.id}</span>
                       <span aria-hidden="true">·</span>
                       <span>{formatBytes(selectedDoc.fileSizeBytes)}</span>
                       <span aria-hidden="true">·</span>
                       <DocStatusLabel status={selectedDoc.processingStatus} />
-                      {selectedDoc.isDemo && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="text-slate-500">Demo record</span>
-                        </>
-                      )}
                     </div>
                     <h2 className="text-lg font-semibold text-slate-900 mt-1 truncate">
                       {selectedDoc.fileName}
                     </h2>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-xs text-slate-500">
+                      <ReconciliationStatusLabel status={selectedDoc.reconciliationStatus} />
+                      <span aria-hidden="true">·</span>
+                      <HumanReviewStatusLabel status={selectedDoc.humanReviewStatus} />
+                      <span aria-hidden="true">·</span>
+                      <span>Uploaded: <span className="font-mono tabular-nums">{formatDateTime(selectedDoc.uploadedAt)}</span></span>
+                      <span aria-hidden="true">·</span>
+                      <span>Source: {selectedDoc.uploadSource || (isDemoDoc(selectedDoc) ? 'Preloaded demonstration dataset' : 'Web upload')}</span>
+                      {selectedDoc.uploadSessionId && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Session: <span className="font-mono text-slate-700">{selectedDoc.uploadSessionId}</span></span>
+                        </>
+                      )}
+                      {selectedDoc.reconciliationRunId && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span>Run: <span className="font-mono text-teal-700">{selectedDoc.reconciliationRunId}</span> ({formatDateTime(selectedDoc.reconciliationCompletedAt)})</span>
+                        </>
+                      )}
+                    </div>
                     {selectedDoc.aiSummary && (
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed max-w-2xl">
+                      <p className="text-xs text-slate-600 mt-2 leading-relaxed max-w-2xl">
                         {selectedDoc.aiSummary}
                       </p>
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {!isDemoDoc(selectedDoc) && isPendingDoc(selectedDoc) && selectedDoc.batchId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRunPendingReconciliation(selectedDoc.batchId)}
+                        disabled={reconciling}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        {reconciling ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <GitCompare className="h-3.5 w-3.5" />}
+                        Run Reconciliation
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => handleExtractWithAi(selectedDoc.id)}
@@ -454,6 +711,47 @@ export function DocumentsView({ workspace, geminiConfigured, initialSelectedDocI
                     </button>
                   </div>
                 </div>
+
+                {/* Explicit Human Verification Controls */}
+                {!isDemoDoc(selectedDoc) && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-md bg-slate-50 border border-slate-200 text-xs">
+                    <span className="text-slate-600">
+                      Human verification is separate from AI extraction and reconciliation completion.
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {selectedDoc.humanReviewStatus !== 'verified_by_user' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleVerifyDocument(selectedDoc, 'verify')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Verify document
+                        </button>
+                      )}
+                      {selectedDoc.humanReviewStatus !== 'rejected_by_user' && (
+                        <button
+                          type="button"
+                          onClick={() => void handleVerifyDocument(selectedDoc, 'reject')}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          Reject
+                        </button>
+                      )}
+                      {isCompletedDoc(selectedDoc) && (
+                        <button
+                          type="button"
+                          onClick={() => void handleReopenDocument(selectedDoc)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          Reopen
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {/* Quick Classification & Batch Assignment */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

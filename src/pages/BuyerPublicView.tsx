@@ -82,6 +82,11 @@ export function BuyerPublicView({ token, onExit }: Props) {
                   <span className="text-slate-500 block">Raw material</span>
                   <span className="font-medium text-slate-900">{data.rawMaterial}</span>
                   <span className="block font-mono text-[11px] text-slate-500">{data.materialGrade}</span>
+                  {data.supplierName && (
+                    <span className="block text-[11px] text-slate-600 mt-1">
+                      Source: {data.supplierName}
+                    </span>
+                  )}
                 </div>
                 <div>
                   <span className="text-slate-500 block">Current stage</span>
@@ -95,6 +100,15 @@ export function BuyerPublicView({ token, onExit }: Props) {
                   </span>
                   <span className="block text-[11px] text-slate-500">
                     {data.verificationSummary.pendingCount} pending · {data.verificationSummary.missingCount} missing
+                  </span>
+                  <span className="block text-[11px] text-slate-500">
+                    {data.verificationSummary.discrepancyCount} discrepancies
+                    {typeof data.verificationSummary.duplicateAlertCount === 'number'
+                      ? ` · ${data.verificationSummary.duplicateAlertCount} duplicate alerts`
+                      : ''}
+                    {typeof data.verificationSummary.informationalCount === 'number'
+                      ? ` · ${data.verificationSummary.informationalCount} notes`
+                      : ''}
                   </span>
                 </div>
               </div>
@@ -138,6 +152,32 @@ export function BuyerPublicView({ token, onExit }: Props) {
                   ))}
                 </ul>
               </section>
+
+              {data.relationships && data.relationships.length > 0 && (
+                <section className="space-y-2.5 pb-5 border-b border-slate-200">
+                  <h2 className="font-semibold text-slate-900">
+                    Cross-document relationships ({data.relationships.length})
+                  </h2>
+                  <ul className="divide-y divide-slate-100">
+                    {data.relationships.map((rel, idx) => (
+                      <li key={`rel-${idx}`} className="py-2 flex items-center justify-between gap-3">
+                        <span className="text-slate-800 font-medium">{rel.title}</span>
+                        <span
+                          className={`text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                            rel.status === 'verified_by_user'
+                              ? 'text-emerald-700'
+                              : rel.status === 'missing_evidence' || rel.status === 'inconsistent_info'
+                                ? 'text-amber-700'
+                                : 'text-sky-700'
+                          }`}
+                        >
+                          {rel.note}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
 
               {(data.missingEvidence.length > 0 || data.unresolvedDiscrepancies.length > 0) && (
                 <section className="space-y-2 pb-5 border-b border-slate-200">

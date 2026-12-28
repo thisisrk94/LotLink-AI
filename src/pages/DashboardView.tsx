@@ -1,8 +1,11 @@
 import {
+  Archive,
   ArrowRight,
+  Clock,
   FilePlus2,
   FileSpreadsheet,
   FolderPlus,
+  GitCompare,
   GitCompareArrows,
   Upload,
 } from 'lucide-react';
@@ -22,8 +25,12 @@ import type { LanguageCode, WorkspaceState } from '../../server/types.ts';
 import { getCopy } from '../i18n/translations.ts';
 import {
   computeClientCompleteness,
+  computeClientQuantityChain,
+  computeVerificationSummary,
   formatDateTime,
   getDocumentCategoryLabel,
+  getSegregationCounts,
+  isCompletedDoc,
 } from '../utils/reconcileClient.ts';
 
 export type NavKey =
@@ -54,8 +61,10 @@ export function DashboardView({ workspace, language, geminiConfigured, onNavigat
     workspace.documents.filter((d) => d.processingStatus === 'needs_review' || d.processingStatus === 'extracted').length +
     workspace.relationships.filter((r) => r.status === 'ai_suggested' || r.status === 'pending_review').length;
   const activeBatches = workspace.batches.filter((b) => b.currentStage !== 'Completed').length;
-  const evidenceGaps = workspace.findings.filter((f) => f.type === 'missing_supporting_record').length;
+  const wsSummary = computeVerificationSummary(workspace.relationships, workspace.findings);
+  const evidenceGaps = wsSummary.missingCount;
   const completedReports = workspace.reports.length;
+  const segCounts = getSegregationCounts(workspace.documents);
 
   // Document category breakdown for Recharts BarChart
   const catCounts = new Map<string, number>();
@@ -169,6 +178,54 @@ export function DashboardView({ workspace, language, geminiConfigured, onNavigat
           </span>
         </div>
       </div>
+
+      {/* Document Lifecycle Segregation Summary */}
+      <section className="grid grid-cols-1 sm:grid-cols-3 gap-3" aria-label="Document segregation counts">
+        <button
+          type="button"
+          onClick={() => onNavigate('documents')}
+          className="text-left bg-white border border-slate-200 hover:border-amber-300 rounded-lg px-4 py-3 flex items-center justify-between gap-3 transition-colors"
+        >
+          <div className="min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-800">
+              <Clock className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+              Pending Reconciliation
+            </span>
+            <p className="text-[11px] text-slate-500 mt-0.5 truncate">New uploads awaiting reconciliation</p>
+          </div>
+          <span className="font-mono text-xl font-semibold text-slate-900 tabular-nums shrink-0">{segCounts.pending}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('reconciliation')}
+          className="text-left bg-white border border-slate-200 hover:border-teal-300 rounded-lg px-4 py-3 flex items-center justify-between gap-3 transition-colors"
+        >
+          <div className="min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-teal-800">
+              <GitCompare className="h-3.5 w-3.5 text-teal-700 shrink-0" />
+              Reconciliation Completed
+            </span>
+            <p className="text-[11px] text-slate-500 mt-0.5 truncate">Processed · awaiting human sign-off</p>
+          </div>
+          <span className="font-mono text-xl font-semibold text-slate-900 tabular-nums shrink-0">{segCounts.completed}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => onNavigate('documents')}
+          className="text-left bg-white border border-slate-200 hover:border-slate-300 rounded-lg px-4 py-3 flex items-center justify-between gap-3 transition-colors"
+        >
+          <div className="min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
+              <Archive className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+              Demo &amp; Historical
+            </span>
+            <p className="text-[11px] text-slate-500 mt-0.5 truncate">Isolated demonstration dataset</p>
+          </div>
+          <span className="font-mono text-xl font-semibold text-slate-900 tabular-nums shrink-0">{segCounts.demo}</span>
+        </button>
+      </section>
 
       {/* Five-Step Evidence Journey (Pitch Deck Slide 5) */}
       <section className="bg-white border border-slate-200 rounded-lg p-5">
@@ -366,6 +423,18 @@ export function DashboardView({ workspace, language, geminiConfigured, onNavigat
                 <span className="text-slate-600">Missing / inconsistent</span>
                 <span className="font-mono font-semibold text-amber-700 tabular-nums">{unresolvedIssues}</span>
               </div>
+              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                <span className="text-slate-600">Unresolved discrepancies</span>
+                <span className="font-mono font-semibold text-amber-700 tabular-nums">{wsSummary.discrepancyCount}</span>
+              </div>
+              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                <span className="text-slate-600">Duplicate-reference alerts</span>
+                <span className="font-mono font-semibold text-amber-800 tabular-nums">{wsSummary.duplicateAlertCount}</span>
+              </div>
+              <div className="flex items-center justify-between pb-2 border-b border-slate-100">
+                <span className="text-slate-600">Informational notes</span>
+                <span className="font-mono font-semibold text-sky-700 tabular-nums">{wsSummary.informationalCount}</span>
+              </div>
               <p className="text-[11px] text-slate-500 leading-relaxed pt-1">
                 AI suggestions never turn verified automatically. Human confirmation is always required.
               </p>
@@ -453,12 +522,50 @@ export function DashboardView({ workspace, language, geminiConfigured, onNavigat
               className="w-16 h-12 rounded object-cover border border-slate-200 shrink-0"
             />
             <div className="min-w-0 flex-1">
-              <p className="text-xs font-medium text-slate-900 truncate">
-                Featured Demo Scenario: LOT-2026-014 (SS-304 Drive Shaft)
-              </p>
-              <p className="text-[11px] text-slate-600 mt-0.5">
-                Trace 100 kg received → 95 kg job-work → 90 kg finished → 88 kg dispatched, plus missing QC report.
-              </p>
+              {(() => {
+                const featBatch = workspace.batches.find((b) => b.id === 'batch-014');
+                const liveCompleted = featBatch
+                  ? workspace.documents.filter(
+                      (d) =>
+                        isCompletedDoc(d) &&
+                        (featBatch.documentIds.includes(d.id) || d.batchId === featBatch.id)
+                    )
+                  : [];
+                if (featBatch && liveCompleted.length > 0) {
+                  const lc = computeClientQuantityChain(featBatch, liveCompleted, 'live');
+                  const qc = lc.find((s) => s.stage === 'Quality Inspection');
+                  const prod = lc.find((s) => s.stage === 'Production Register');
+                  const dc = lc.find((s) => s.stage === 'Delivery Challan');
+                  const qcPart =
+                    qc && qc.status !== 'missing'
+                      ? `QC: ${qc.inspectedCount ?? '—'} pres / ${qc.acceptedCount ?? '—'} acc / ${qc.heldCount ?? 0} held`
+                      : 'QC pending';
+                  const dcPart =
+                    dc && dc.status !== 'missing'
+                      ? `${dc.quantity ?? '—'} ${dc.unit} dispatched (${dc.pieceCount ?? '—'} pcs${dc.explainedByQcHeld ? ', diff explained by QC held' : ''})`
+                      : 'dispatch pending';
+                  return (
+                    <>
+                      <p className="text-xs font-medium text-slate-900 truncate">
+                        Live Reconciled: {featBatch.batchCode} ({featBatch.productName})
+                      </p>
+                      <p className="text-[11px] text-slate-600 mt-0.5">
+                        {prod?.finishedOutputQuantity ?? '—'} {prod?.finishedOutputUnit || 'kg'} output ({prod?.pieceCount ?? '—'} pcs) → {qcPart} → {dcPart}.
+                      </p>
+                    </>
+                  );
+                }
+                return (
+                  <>
+                    <p className="text-xs font-medium text-slate-900 truncate">
+                      Featured Demo Scenario: LOT-2026-014 (SS-304 Drive Shaft)
+                    </p>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Demo baseline: 100 kg received → 95 kg issued / input → 90 kg finished (180 pcs) → 88 kg dispatched (176 pcs), plus missing QC report.
+                    </p>
+                  </>
+                );
+              })()}
             </div>
             <button
               type="button"

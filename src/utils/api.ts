@@ -41,6 +41,11 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 
 export const api = {
   getWorkspace: () => request<{ workspace: WorkspaceState; geminiConfigured: boolean }>('/api/workspace'),
+  restoreWorkspace: (workspace: WorkspaceState) =>
+    request<{ workspace: WorkspaceState; restoredDocuments: number }>('/api/workspace/restore', {
+      method: 'POST',
+      body: JSON.stringify({ workspace }),
+    }),
   resetWorkspace: () => request<{ workspace: WorkspaceState }>('/api/workspace/reset', { method: 'POST' }),
   updateBusiness: (patch: Record<string, string>) =>
     request<{ workspace: WorkspaceState }>('/api/workspace/business', {
@@ -63,16 +68,58 @@ export const api = {
     fileSizeBytes: number;
     dataUrl?: string;
     batchId?: string;
+    uploadSessionId?: string;
+    isSupplementary?: boolean;
+    supplementaryNote?: string;
+    uploadSource?: string;
+    category?: string;
+    documentNumber?: string;
+    documentDate?: string;
+    partyName?: string;
+    remarks?: string;
+    inspectedCount?: number;
+    acceptedCount?: number;
+    heldCount?: number;
+    qcCountUnit?: string;
+    qcDispositionNote?: string;
   }) =>
     request<{ document: DocumentRecord; workspace: WorkspaceState }>('/api/documents', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateDocument: (id: string, patch: { category?: string; batchId?: string; processingStatus?: string }) =>
+  updateDocument: (
+    id: string,
+    patch: {
+      category?: string;
+      batchId?: string;
+      processingStatus?: string;
+      documentNumber?: string;
+      documentDate?: string;
+      partyName?: string;
+      poNumber?: string;
+      quantity?: number;
+      unit?: string;
+    }
+  ) =>
     request<{ document: DocumentRecord; workspace: WorkspaceState }>(`/api/documents/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
+  verifyDocument: (id: string, action: 'verify' | 'reject', note?: string) =>
+    request<{ document: DocumentRecord; workspace: WorkspaceState }>(
+      `/api/documents/${encodeURIComponent(id)}/verify`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action, note }),
+      }
+    ),
+  reopenDocumentReconciliation: (id: string) =>
+    request<{ document: DocumentRecord; workspace: WorkspaceState }>(
+      `/api/documents/${encodeURIComponent(id)}/reopen-reconciliation`,
+      {
+        method: 'POST',
+      }
+    ),
   deleteDocument: (id: string) =>
     request<{ workspace: WorkspaceState }>(`/api/documents/${encodeURIComponent(id)}`, {
       method: 'DELETE',
@@ -89,6 +136,25 @@ export const api = {
     request<{ document: DocumentRecord; workspace: WorkspaceState }>('/api/ai/extract-document', {
       method: 'POST',
       body: JSON.stringify({ documentId }),
+    }),
+  runScopedReconciliation: (payload: {
+    batchId: string;
+    uploadSessionId?: string;
+    includeAiExplanation?: boolean;
+    includeCompletedInSession?: boolean;
+  }) =>
+    request<{
+      skipped?: boolean;
+      skippedDuplicate?: boolean;
+      reason?: string;
+      run?: import('../../server/types.ts').ReconciliationRun;
+      findings?: import('../../server/types.ts').ReconciliationFinding[];
+      addedRelationships?: number;
+      refreshedRelationships?: number;
+      workspace: WorkspaceState;
+    }>('/api/reconciliation/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   runReconciliationWithAi: (batchId: string) =>
     request<{

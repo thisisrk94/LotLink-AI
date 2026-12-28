@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Building2,
+  CheckCircle2,
+  Database,
   FileBarChart2,
   FileSearch,
   GitCompareArrows,
@@ -15,6 +18,14 @@ import {
 } from 'lucide-react';
 import type { LanguageCode, WorkspaceState } from '../server/types.ts';
 import { api } from './utils/api.ts';
+import {
+  classifyStorageError,
+  isIndexedDbAvailable,
+  loadWorkspaceFromLocalDb,
+  mergeWorkspacesNonDestructive,
+  saveWorkspaceToLocalDb,
+  type StorageIndicatorStatus,
+} from './storage/localDb.ts';
 import { getCopy } from './i18n/translations.ts';
 import { DashboardView, type NavKey } from './pages/DashboardView.tsx';
 import { DocumentsView } from './pages/DocumentsView.tsx';
@@ -43,6 +54,42 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
   const [buyerToken, setBuyerToken] = useState<string | null>(getBuyerTokenFromHash);
+  const [storageStatus, setStorageStatus] = useState<StorageIndicatorStatus>('initializing');
+  const [storageError, setStorageError] = useState<string | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+
+  const persistWorkspaceLocally = useCallback(
+    (nextWs: WorkspaceState, options?: { pruneRemoved?: boolean }) => {
+      if (!isIndexedDbAvailable()) {
+        setStorageStatus('unavailable');
+        setStorageError('Browser local storage (IndexedDB) is unavailable.');
+        return;
+      }
+      setStorageStatus('saving');
+      setStorageError(null);
+      saveChainRef.current = saveChainRef.current
+        .then(async () => {
+          const savedIso = await saveWorkspaceToLocalDb(nextWs, options);
+          setLastSavedAt(savedIso);
+          setStorageStatus('saved');
+          setStorageError(null);
+        })
+        .catch((err) => {
+          setStorageStatus('error');
+          setStorageError(classifyStorageError(err));
+        });
+    },
+    []
+  );
+
+  const handleWorkspaceChange = useCallback(
+    (nextWs: WorkspaceState) => {
+      setWorkspace(nextWs);
+      persistWorkspaceLocally(nextWs, { pruneRemoved: true });
+    },
+    [persistWorkspaceLocally]
+  );
 
   useEffect(() => {
     const onHashChange = () => setBuyerToken(getBuyerTokenFromHash());
@@ -52,20 +99,101 @@ export default function App() {
 
   useEffect(() => {
     if (buyerToken) return;
-    setLoading(true);
-    setLoadError(null);
-    api
-      .getWorkspace()
-      .then((res) => {
-        setWorkspace(res.workspace);
-        setGeminiConfigured(res.geminiConfigured);
-        setLanguage(res.workspace.settings.language || 'en');
-      })
-      .catch((err) => {
-        setLoadError(err instanceof Error ? err.message : 'Unable to load workspace.');
-      })
-      .finally(() => setLoading(false));
-  }, [buyerToken]);
+    let cancelled = false;
+
+    async function bootstrap() {
+      setLoading(true);
+      setLoadError(null);
+
+      // 1. Initialize and read existing browser-local IndexedDB first
+      let localData: { workspace: WorkspaceState; lastSavedAt: string | null } | null = null;
+      const idbSupported = isIndexedDbAvailable();
+      if (idbSupported) {
+        try {
+          localData = await loadWorkspaceFromLocalDb();
+          if (!cancelled && localData?.lastSavedAt) {
+            setLastSavedAt(localData.lastSavedAt);
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setStorageStatus('error');
+            setStorageError(classifyStorageError(err));
+          }
+        }
+      } else if (!cancelled) {
+        setStorageStatus('unavailable');
+        setStorageError('IndexedDB is unavailable in this browser mode.');
+      }
+
+      // 2. Fetch server state (checks Gemini readiness + provides default demo baseline)
+      let serverData: { workspace: WorkspaceState; geminiConfigured: boolean } | null = null;
+      try {
+        serverData = await api.getWorkspace();
+        if (!cancelled) {
+          setGeminiConfigured(serverData.geminiConfigured);
+        }
+      } catch (err) {
+        if (!localData && !cancelled) {
+          setLoadError(err instanceof Error ? err.message : 'Unable to load workspace.');
+          setLoading(false);
+          return;
+        }
+      }
+
+      // 3. Decide authoritative startup state (NEVER overwrite existing IndexedDB with demo-only data)
+      let finalWorkspace: WorkspaceState | null = null;
+      if (localData && serverData) {
+        const merged = mergeWorkspacesNonDestructive(localData.workspace, serverData.workspace);
+        finalWorkspace = merged;
+
+        // Re-hydrate server memory/store if local browser has records missing on server (e.g. after restart)
+        const serverDocIds = new Set(serverData.workspace.documents.map((d) => d.id));
+        const serverRunIds = new Set((serverData.workspace.reconciliationRuns || []).map((r) => r.id));
+        const hasLocalOnly =
+          merged.documents.some((d) => !serverDocIds.has(d.id)) ||
+          (merged.reconciliationRuns || []).some((r) => !serverRunIds.has(r.id));
+        const hasLocalLiveDocs = localData.workspace.documents.some(
+          (d) => d.recordOrigin === 'live_upload' || !d.isDemo
+        );
+
+        if (hasLocalOnly || hasLocalLiveDocs) {
+          try {
+            await api.restoreWorkspace(merged);
+          } catch {
+            // Retry with structured metadata only (browser IndexedDB keeps full binary Blobs)
+            try {
+              const slimWorkspace: WorkspaceState = {
+                ...merged,
+                documents: merged.documents.map(({ previewDataUrl: _omit, ...rest }) => rest),
+              };
+              await api.restoreWorkspace(slimWorkspace);
+            } catch {
+              // Non-fatal: browser-local IndexedDB stays intact even if server restore is temporarily unavailable
+            }
+          }
+        }
+        persistWorkspaceLocally(merged, { pruneRemoved: false });
+      } else if (localData) {
+        finalWorkspace = localData.workspace;
+        if (!cancelled) setStorageStatus('saved');
+      } else if (serverData) {
+        finalWorkspace = serverData.workspace;
+        // First visit / empty IndexedDB: migrate server/demo baseline into LotLinkAI_LocalDB automatically
+        persistWorkspaceLocally(serverData.workspace, { pruneRemoved: false });
+      }
+
+      if (!cancelled && finalWorkspace) {
+        setWorkspace(finalWorkspace);
+        setLanguage(finalWorkspace.settings.language || 'en');
+      }
+      if (!cancelled) setLoading(false);
+    }
+
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
+  }, [buyerToken, persistWorkspaceLocally]);
 
   const handleNavigate = (view: NavKey, targetId?: string) => {
     setActiveNav(view);
@@ -77,11 +205,16 @@ export default function App() {
   const handleLanguageChange = async (next: LanguageCode) => {
     setLanguage(next);
     if (workspace) {
+      const localUpdated: WorkspaceState = {
+        ...workspace,
+        settings: { ...workspace.settings, language: next },
+      };
+      handleWorkspaceChange(localUpdated);
       try {
         const res = await api.updateSettings({ language: next });
-        setWorkspace(res.workspace);
+        handleWorkspaceChange(res.workspace);
       } catch {
-        // Keep local language active
+        // Keep local language persisted in IndexedDB
       }
     }
   };
@@ -267,6 +400,48 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            {/* Compact Local Storage Status Indicator */}
+            <button
+              type="button"
+              onClick={() => handleNavigate('settings')}
+              title={
+                storageError ||
+                (storageStatus === 'saved' && lastSavedAt
+                  ? `Saved locally in IndexedDB (${new Date(lastSavedAt).toLocaleString('en-IN')})`
+                  : 'Local browser storage status')
+              }
+              className={`hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                storageStatus === 'saved'
+                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-50'
+                  : storageStatus === 'saving' || storageStatus === 'initializing'
+                    ? 'border-slate-200 bg-slate-50 text-slate-600'
+                    : storageStatus === 'unavailable'
+                      ? 'border-amber-200 bg-amber-50 text-amber-800'
+                      : 'border-rose-200 bg-rose-50 text-rose-800'
+              }`}
+            >
+              {storageStatus === 'saving' || storageStatus === 'initializing' ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : storageStatus === 'saved' ? (
+                <CheckCircle2 className="h-3 w-3 text-emerald-700" />
+              ) : storageStatus === 'unavailable' ? (
+                <Database className="h-3 w-3 text-amber-700" />
+              ) : (
+                <AlertTriangle className="h-3 w-3 text-rose-700" />
+              )}
+              <span>
+                {storageStatus === 'saving'
+                  ? 'Saving...'
+                  : storageStatus === 'saved'
+                    ? 'Saved locally'
+                    : storageStatus === 'unavailable'
+                      ? 'Storage unavailable'
+                      : storageStatus === 'error'
+                        ? 'Save failed'
+                        : 'Loading...'}
+              </span>
+            </button>
+
             {/* Bilingual Toggle */}
             <div className="flex items-center bg-slate-100 rounded-md p-0.5">
               <button
@@ -367,7 +542,7 @@ export default function App() {
               workspace={workspace}
               geminiConfigured={geminiConfigured}
               initialSelectedDocId={navTargetId}
-              onWorkspaceChange={setWorkspace}
+              onWorkspaceChange={handleWorkspaceChange}
             />
           )}
           {activeNav === 'reconciliation' && (
@@ -375,14 +550,14 @@ export default function App() {
               workspace={workspace}
               geminiConfigured={geminiConfigured}
               initialBatchId={navTargetId}
-              onWorkspaceChange={setWorkspace}
+              onWorkspaceChange={handleWorkspaceChange}
             />
           )}
           {activeNav === 'batches' && (
             <BatchesView
               workspace={workspace}
               initialBatchId={navTargetId}
-              onWorkspaceChange={setWorkspace}
+              onWorkspaceChange={handleWorkspaceChange}
               onOpenReconciliation={(batchId) => handleNavigate('reconciliation', batchId)}
             />
           )}
@@ -390,7 +565,7 @@ export default function App() {
             <ReportsView
               workspace={workspace}
               geminiConfigured={geminiConfigured}
-              onWorkspaceChange={setWorkspace}
+              onWorkspaceChange={handleWorkspaceChange}
               onOpenBuyerView={handleOpenBuyerView}
             />
           )}
@@ -405,7 +580,7 @@ export default function App() {
             <WorkspaceView
               workspace={workspace}
               initialTab={navTargetId}
-              onWorkspaceChange={setWorkspace}
+              onWorkspaceChange={handleWorkspaceChange}
             />
           )}
           {activeNav === 'settings' && (
@@ -413,8 +588,11 @@ export default function App() {
               workspace={workspace}
               language={language}
               geminiConfigured={geminiConfigured}
+              storageStatus={storageStatus}
+              storageError={storageError}
+              lastSavedAt={lastSavedAt}
               onLanguageChange={handleLanguageChange}
-              onWorkspaceChange={setWorkspace}
+              onWorkspaceChange={handleWorkspaceChange}
             />
           )}
         </main>

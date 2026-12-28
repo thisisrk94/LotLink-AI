@@ -28,6 +28,19 @@ export interface ExtractedField {
   updatedAt: string;
 }
 
+export type RecordOrigin = 'demo' | 'live_upload';
+
+export type ReconciliationStatus =
+  | 'demo_historical'
+  | 'pending_reconciliation'
+  | 'completed_no_discrepancies'
+  | 'completed_discrepancies_detected'
+  | 'awaiting_human_verification'
+  | 'verified_by_user'
+  | 'rejected_by_user';
+
+export type HumanReviewStatus = 'pending' | 'verified_by_user' | 'rejected_by_user';
+
 export interface DocumentRecord {
   id: string;
   fileName: string;
@@ -37,6 +50,13 @@ export interface DocumentRecord {
   uploadedAt: string;
   uploadedBy: string;
   isDemo: boolean;
+  recordOrigin?: RecordOrigin;
+  uploadSource?: string;
+  uploadSessionId?: string;
+  reconciliationStatus?: ReconciliationStatus;
+  reconciliationRunId?: string;
+  reconciliationCompletedAt?: string;
+  humanReviewStatus?: HumanReviewStatus;
   processingStatus: ProcessingStatus;
   aiProcessed: boolean;
   aiSummary?: string;
@@ -55,6 +75,57 @@ export interface DocumentRecord {
   totalValue?: number;
   currency?: string;
   remarks?: string;
+  // Semantic production & dispatch quantity fields (prevent conflating input vs finished output)
+  inputQuantity?: number;
+  inputUnit?: string;
+  finishedOutputQuantity?: number;
+  finishedOutputUnit?: string;
+  finishedOutputCount?: number;
+  finishedOutputCountUnit?: string;
+  nominalUnitWeight?: number;
+  processBalanceQuantity?: number;
+  processBalanceUnit?: string;
+  dispatchedCount?: number;
+  dispatchedCountUnit?: string;
+  quantityMappingNeedsReview?: boolean;
+  quantityMappingNote?: string;
+  // Semantic Quality Inspection counts and weights (strictly separated; never substitute accepted for presented)
+  inspectedCount?: number;
+  acceptedCount?: number;
+  heldCount?: number;
+  qcCountUnit?: string;
+  inspectedWeight?: number;
+  acceptedWeight?: number;
+  heldWeight?: number;
+  qcWeightUnit?: string;
+  qcWeightIsNominal?: boolean;
+  qcDispositionNote?: string;
+  // Supplementary evidence attached to an existing reconciliation session
+  isSupplementary?: boolean;
+  supplementaryNote?: string;
+}
+
+export interface ReconciliationRun {
+  id: string;
+  batchId: string;
+  batchCode: string;
+  uploadSessionId: string;
+  documentIds: string[];
+  startedAt: string;
+  completedAt: string;
+  status: 'completed_no_discrepancies' | 'completed_discrepancies_detected';
+  discrepancyCount: number;
+  hasDiscrepancies: boolean;
+  aiExplanation?: string;
+  aiReviewQuestions?: string[];
+  aiModel?: string;
+  aiStatusNote?: string;
+  fingerprint: string;
+  triggeredBy: string;
+  logicVersion?: string;
+  isSuperseded?: boolean;
+  supersededByRunId?: string;
+  supplementaryDocumentIds?: string[];
 }
 
 export type RelationshipStatus =
@@ -84,8 +155,18 @@ export interface EvidenceRelationship {
   title: string;
   rationale: string;
   origin: 'ai' | 'deterministic' | 'user';
+  scope?: 'demo' | 'live';
+  uploadSessionId?: string;
+  reconciliationRunId?: string;
   status: RelationshipStatus;
   quantityDelta?: {
+    fromValue: number;
+    toValue: number;
+    unit: string;
+    difference: number;
+    note: string;
+  };
+  pieceCountDelta?: {
     fromValue: number;
     toValue: number;
     unit: string;
@@ -104,6 +185,10 @@ export interface ReconciliationFinding {
   severity: 'info' | 'warning' | 'alert';
   type:
     | 'quantity_difference'
+    | 'process_balance'
+    | 'piece_count_difference'
+    | 'quantity_mapping_review'
+    | 'qc_disposition'
     | 'date_inconsistency'
     | 'missing_reference'
     | 'duplicate_document_number'
@@ -114,6 +199,9 @@ export interface ReconciliationFinding {
   sourceDocumentIds: string[];
   metricLabel?: string;
   detectedBy: 'deterministic' | 'ai';
+  scope?: 'demo' | 'live';
+  uploadSessionId?: string;
+  reconciliationRunId?: string;
 }
 
 export interface QuantityStageMetric {
@@ -124,7 +212,42 @@ export interface QuantityStageMetric {
   unit: string;
   deltaFromPrevious?: number | null;
   deltaNote?: string;
-  status: 'matched' | 'difference' | 'missing' | 'unit_converted';
+  comparisonLabel?: string;
+  status: 'matched' | 'difference' | 'missing' | 'unit_converted' | 'needs_review';
+  // Production input vs finished output separation & piece count traceability
+  inputQuantity?: number | null;
+  inputUnit?: string;
+  inputDeltaFromPrevious?: number | null;
+  inputDeltaNote?: string;
+  inputStatus?: 'matched' | 'difference' | 'missing' | 'unit_converted' | 'needs_review';
+  finishedOutputQuantity?: number | null;
+  finishedOutputUnit?: string;
+  processBalanceQuantity?: number | null;
+  processBalanceUnit?: string;
+  processBalanceNote?: string;
+  nominalUnitWeight?: number | null;
+  pieceCount?: number | null;
+  pieceCountUnit?: string;
+  pieceCountDeltaFromPrevious?: number | null;
+  pieceCountDeltaNote?: string;
+  mappingNeedsReview?: boolean;
+  mappingNote?: string;
+  // Quality Inspection breakdown (presented vs accepted vs held; counts & nominal weights strictly separated)
+  inspectedCount?: number | null;
+  inspectedWeight?: number | null;
+  acceptedCount?: number | null;
+  acceptedWeight?: number | null;
+  heldCount?: number | null;
+  heldWeight?: number | null;
+  qcCountUnit?: string;
+  qcWeightUnit?: string;
+  qcWeightIsNominal?: boolean;
+  qcDispositionNote?: string;
+  // Cross-stage Delivery Challan reconciliation endpoints (kept explicit to avoid QC -> Delivery mislabelling)
+  explainedByQcHeld?: boolean;
+  qcAcceptedToDeliveryWeightDelta?: number | null;
+  qcAcceptedToDeliveryPieceDelta?: number | null;
+  qcAcceptedToDeliveryNote?: string;
 }
 
 export interface ProductionBatch {
@@ -204,6 +327,17 @@ export interface EvidenceReportShareConfig {
   expiresAt?: string;
 }
 
+export interface VerificationSummary {
+  verifiedCount: number;
+  pendingCount: number;
+  missingCount: number;
+  discrepancyCount: number;
+  duplicateAlertCount?: number;
+  openActionableCount?: number;
+  informationalCount?: number;
+  totalFindingsCount?: number;
+}
+
 export interface EvidenceReport {
   id: string;
   reportNumber: string;
@@ -214,12 +348,7 @@ export interface EvidenceReport {
   aiSummary?: string;
   aiSummaryGeneratedAt?: string;
   aiSummaryModel?: string;
-  verificationSummary: {
-    verifiedCount: number;
-    pendingCount: number;
-    missingCount: number;
-    discrepancyCount: number;
-  };
+  verificationSummary: VerificationSummary;
   shareConfig: EvidenceReportShareConfig;
   isDemo: boolean;
 }
@@ -232,6 +361,8 @@ export interface WorkspaceState {
   batches: ProductionBatch[];
   relationships: EvidenceRelationship[];
   findings: ReconciliationFinding[];
+  reconciliationRuns?: ReconciliationRun[];
+  activeUploadSessions?: Record<string, string>;
   reports: EvidenceReport[];
   auditTrail: AuditEvent[];
   settings: {
@@ -263,16 +394,16 @@ export interface PublicBuyerReportPayload {
     status: 'verified' | 'pending_review' | 'missing';
     note: string;
   }>;
+  relationships?: Array<{
+    title: string;
+    status: RelationshipStatus;
+    note: string;
+  }>;
   quantityReconciliation: QuantityStageMetric[];
   missingEvidence: string[];
   unresolvedDiscrepancies: string[];
   aiSummary?: string;
-  verificationSummary: {
-    verifiedCount: number;
-    pendingCount: number;
-    missingCount: number;
-    discrepancyCount: number;
-  };
+  verificationSummary: VerificationSummary;
   shareNotice: string;
   isDemo: boolean;
 }

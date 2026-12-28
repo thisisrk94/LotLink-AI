@@ -7,12 +7,25 @@ import * as XLSX from 'xlsx';
 import { createServer as createViteServer } from 'vite';
 import {
   appendAuditEvent,
+  clearActiveUploadSession,
   generateId,
+  getOrCreateActiveUploadSession,
   loadWorkspace,
   resetWorkspace,
   saveWorkspace,
 } from './server/store.ts';
-import { computeBatchQuantityChain } from './server/reconcileEngine.ts';
+import {
+  RECONCILIATION_LOGIC_VERSION,
+  buildCanonicalChainRelationships,
+  computeBatchQuantityChain,
+  computeScopeFingerprint,
+  isDemoDocument,
+  isPendingReconciliation,
+  isReconciliationCompleted,
+  runScopedLiveReconciliation,
+} from './server/reconcileEngine.ts';
+import { computeVerificationSummary, resolveDocumentQuantities } from './server/quantitySemantics.ts';
+import { buildPublicBuyerReportPayload, finalizeSummaryNarrative } from './server/buyerReport.ts';
 import { classifyGeminiError, getGeminiClient, isGeminiConfigured } from './server/geminiClient.ts';
 import type {
   DocumentCategory,
@@ -20,6 +33,7 @@ import type {
   EvidenceReport,
   ExtractedField,
   PublicBuyerReportPayload,
+  ReconciliationRun,
 } from './server/types.ts';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -107,7 +121,7 @@ function extractGroundedSources(steps: unknown): Array<{ url: string; title?: st
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '16mb' }));
+  app.use(express.json({ limit: '24mb' }));
 
   // Basic health endpoint (never exposes secrets)
   app.get('/api/health', (_req, res) => {
@@ -139,6 +153,131 @@ async function createApp() {
     });
     saveWorkspace(state);
     res.json({ workspace: state });
+  });
+
+  // Non-destructive workspace restore from browser-local IndexedDB (preserves existing server records)
+  app.post('/api/workspace/restore', (req, res) => {
+    const body = req.body ?? {};
+    const incoming = body.workspace as Record<string, unknown> | undefined;
+    if (!incoming || typeof incoming !== 'object' || !Array.isArray(incoming.documents) || !Array.isArray(incoming.batches)) {
+      res.status(400).json({ error: 'Invalid workspace restore payload.' });
+      return;
+    }
+
+    const state = loadWorkspace();
+
+    // Merge documents by ID (incoming local-first live records win for user edits/extractions/verifications)
+    const docMap = new Map(state.documents.map((d) => [d.id, d]));
+    let restoredDocs = 0;
+    for (const rawDoc of incoming.documents) {
+      if (!rawDoc || typeof rawDoc !== 'object' || typeof (rawDoc as { id?: unknown }).id !== 'string') continue;
+      const doc = rawDoc as DocumentRecord;
+      const existing = docMap.get(doc.id);
+      if (!existing) {
+        docMap.set(doc.id, doc);
+        restoredDocs++;
+      } else {
+        docMap.set(doc.id, {
+          ...existing,
+          ...doc,
+          previewDataUrl: doc.previewDataUrl || existing.previewDataUrl,
+          parsedText: doc.parsedText || existing.parsedText,
+        });
+      }
+    }
+    state.documents = Array.from(docMap.values()).sort(
+      (a, b) => Date.parse(b.uploadedAt || '') - Date.parse(a.uploadedAt || '')
+    );
+
+    // Merge batches by ID
+    const batchMap = new Map(state.batches.map((b) => [b.id, b]));
+    for (const rawBatch of incoming.batches) {
+      if (!rawBatch || typeof rawBatch !== 'object' || typeof (rawBatch as { id?: unknown }).id !== 'string') continue;
+      const batch = rawBatch as typeof state.batches[number];
+      const existing = batchMap.get(batch.id);
+      if (!existing) {
+        batchMap.set(batch.id, batch);
+      } else {
+        batchMap.set(batch.id, {
+          ...existing,
+          ...batch,
+          documentIds: Array.from(new Set([...(existing.documentIds || []), ...(batch.documentIds || [])])),
+        });
+      }
+    }
+    state.batches = Array.from(batchMap.values());
+
+    if (Array.isArray(incoming.relationships)) {
+      const relMap = new Map(state.relationships.map((r) => [r.id, r]));
+      for (const rel of incoming.relationships) {
+        if (rel && typeof rel === 'object' && typeof (rel as { id?: unknown }).id === 'string') {
+          relMap.set((rel as { id: string }).id, rel as typeof state.relationships[number]);
+        }
+      }
+      state.relationships = Array.from(relMap.values());
+    }
+
+    if (Array.isArray(incoming.reconciliationRuns)) {
+      const runMap = new Map((state.reconciliationRuns || []).map((r) => [r.id, r]));
+      for (const run of incoming.reconciliationRuns) {
+        if (run && typeof run === 'object' && typeof (run as { id?: unknown }).id === 'string') {
+          runMap.set((run as { id: string }).id, run as ReconciliationRun);
+        }
+      }
+      state.reconciliationRuns = Array.from(runMap.values()).sort(
+        (a, b) => Date.parse(b.completedAt || '') - Date.parse(a.completedAt || '')
+      );
+    }
+
+    if (Array.isArray(incoming.findings)) {
+      const findingMap = new Map(state.findings.map((f) => [f.id, f]));
+      for (const f of incoming.findings) {
+        if (f && typeof f === 'object' && typeof (f as { id?: unknown }).id === 'string') {
+          const rec = f as typeof state.findings[number];
+          if (rec.scope === 'live') findingMap.set(rec.id, rec);
+        }
+      }
+      state.findings = Array.from(findingMap.values());
+    }
+
+    if (Array.isArray(incoming.reports)) {
+      const repMap = new Map(state.reports.map((r) => [r.id, r]));
+      for (const rep of incoming.reports) {
+        if (rep && typeof rep === 'object' && typeof (rep as { id?: unknown }).id === 'string') {
+          repMap.set((rep as { id: string }).id, rep as EvidenceReport);
+        }
+      }
+      state.reports = Array.from(repMap.values());
+    }
+
+    if (Array.isArray(incoming.auditTrail)) {
+      const auditMap = new Map(state.auditTrail.map((a) => [a.id, a]));
+      for (const evt of incoming.auditTrail) {
+        if (evt && typeof evt === 'object' && typeof (evt as { id?: unknown }).id === 'string') {
+          auditMap.set((evt as { id: string }).id, evt as typeof state.auditTrail[number]);
+        }
+      }
+      state.auditTrail = Array.from(auditMap.values())
+        .sort((a, b) => Date.parse(b.timestamp || '') - Date.parse(a.timestamp || ''))
+        .slice(0, 300);
+    }
+
+    if (incoming.activeUploadSessions && typeof incoming.activeUploadSessions === 'object') {
+      state.activeUploadSessions = {
+        ...(state.activeUploadSessions || {}),
+        ...(incoming.activeUploadSessions as Record<string, string>),
+      };
+    }
+
+    if (incoming.business && typeof incoming.business === 'object') {
+      state.business = { ...state.business, ...(incoming.business as typeof state.business) };
+    }
+    if (incoming.settings && typeof incoming.settings === 'object') {
+      state.settings = { ...state.settings, ...(incoming.settings as typeof state.settings) };
+    }
+
+    saveWorkspace(state);
+    res.json({ workspace: state, restoredDocuments: restoredDocs });
   });
 
   // Update business profile or settings
@@ -265,23 +404,213 @@ async function createApp() {
       }
     }
 
+    const uploadSource = sanitizeText(body.uploadSource, 80) || 'Web upload';
+    const requestedCategory = sanitizeText(body.category, 60) as DocumentCategory;
+    const category: DocumentCategory = ALLOWED_CATEGORIES.includes(requestedCategory)
+      ? requestedCategory
+      : 'other';
+
+    if (batchId && !state.batches.some((b) => b.id === batchId)) {
+      res.status(404).json({ error: 'Selected batch not found.' });
+      return;
+    }
+
+    const requestedSessionId =
+      typeof body.uploadSessionId === 'string' && body.uploadSessionId.trim()
+        ? sanitizeText(body.uploadSessionId, 80)
+        : undefined;
+    const isExistingBatchSession = Boolean(
+      batchId &&
+        requestedSessionId &&
+        ((state.reconciliationRuns || []).some(
+          (r) => r.batchId === batchId && r.uploadSessionId === requestedSessionId
+        ) ||
+          state.documents.some(
+            (d) =>
+              !isDemoDocument(d) &&
+              (d.batchId === batchId || state.batches.find((b) => b.id === batchId)?.documentIds.includes(d.id)) &&
+              d.uploadSessionId === requestedSessionId
+          ) ||
+          state.activeUploadSessions?.[batchId] === requestedSessionId)
+    );
+    const uploadSessionId =
+      requestedSessionId && isExistingBatchSession
+        ? requestedSessionId
+        : getOrCreateActiveUploadSession(state, batchId);
+
+    const isSupplementary = Boolean(
+      body.isSupplementary ||
+        (requestedSessionId &&
+          isExistingBatchSession &&
+          (state.reconciliationRuns || []).some(
+            (r) => r.batchId === batchId && r.uploadSessionId === requestedSessionId
+          ))
+    );
+    const supplementaryNote = body.supplementaryNote ? sanitizeText(body.supplementaryNote, 300) : undefined;
+
+    // Duplicate prevention within the exact same live batch + upload session
+    if (batchId) {
+      const requestedDocNum = sanitizeText(body.documentNumber, 80).trim().toUpperCase();
+      const dupInSession = state.documents.find((existing) => {
+        if (isDemoDocument(existing)) return false;
+        if (existing.batchId !== batchId || existing.uploadSessionId !== uploadSessionId) return false;
+        if (requestedDocNum && (existing.documentNumber || '').trim().toUpperCase() === requestedDocNum) {
+          return true;
+        }
+        if (
+          existing.fileName.trim().toLowerCase() === fileName.toLowerCase() &&
+          fileSizeBytes > 0 &&
+          existing.fileSizeBytes === fileSizeBytes
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (dupInSession) {
+        res.status(409).json({
+          error: `Duplicate document detected in session ${uploadSessionId}: ${dupInSession.fileName} (${dupInSession.id}) is already present.`,
+          code: 'DUPLICATE_IN_SESSION',
+          existingDocumentId: dupInSession.id,
+        });
+        return;
+      }
+    }
+
+    const parseOptionalNum = (val: unknown): number | undefined => {
+      if (typeof val === 'number' && !Number.isNaN(val)) return val;
+      if (typeof val === 'string' && val.trim() !== '') {
+        const parsed = Number.parseFloat(val);
+        return Number.isNaN(parsed) ? undefined : parsed;
+      }
+      return undefined;
+    };
+
+    const parsedQuantity = parseOptionalNum(body.quantity);
+    const parsedTotalValue = parseOptionalNum(body.totalValue);
+    const parsedInspectedCount = parseOptionalNum(body.inspectedCount);
+    const parsedAcceptedCount = parseOptionalNum(body.acceptedCount);
+    const parsedHeldCount = parseOptionalNum(body.heldCount);
+    const parsedInspectedWeight = parseOptionalNum(body.inspectedWeight);
+    const parsedAcceptedWeight = parseOptionalNum(body.acceptedWeight);
+    const parsedHeldWeight = parseOptionalNum(body.heldWeight);
+    const parsedNominalUnitWeight = parseOptionalNum(body.nominalUnitWeight);
+
     const doc: DocumentRecord = {
       id: `DOC-${new Date().getFullYear()}-${String(state.documents.length + 1).padStart(3, '0')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
       fileName,
       mimeType,
       fileSizeBytes,
-      category: 'other',
+      category,
       uploadedAt: new Date().toISOString(),
       uploadedBy: state.business.ownerName,
       isDemo: false,
+      recordOrigin: 'live_upload',
+      uploadSource,
+      uploadSessionId,
+      reconciliationStatus: 'pending_reconciliation',
+      humanReviewStatus: 'pending',
       processingStatus: 'uploaded',
       aiProcessed: false,
       batchId,
+      documentNumber: sanitizeText(body.documentNumber, 80) || undefined,
+      documentDate: sanitizeText(body.documentDate, 30) || undefined,
+      partyName: sanitizeText(body.partyName, 140) || undefined,
+      poNumber: sanitizeText(body.poNumber, 80) || undefined,
+      materialDescription: sanitizeText(body.materialDescription, 180) || undefined,
+      quantity: parsedQuantity,
+      unit: sanitizeText(body.unit, 30) || undefined,
+      totalValue: parsedTotalValue,
+      remarks: sanitizeText(body.remarks, 300) || undefined,
+      nominalUnitWeight: parsedNominalUnitWeight,
+      inspectedCount: parsedInspectedCount,
+      acceptedCount: parsedAcceptedCount,
+      heldCount: parsedHeldCount,
+      qcCountUnit: body.qcCountUnit ? sanitizeText(body.qcCountUnit, 20) : undefined,
+      inspectedWeight: parsedInspectedWeight,
+      acceptedWeight: parsedAcceptedWeight,
+      heldWeight: parsedHeldWeight,
+      qcWeightUnit: body.qcWeightUnit ? sanitizeText(body.qcWeightUnit, 20) : undefined,
+      qcWeightIsNominal: typeof body.qcWeightIsNominal === 'boolean' ? body.qcWeightIsNominal : undefined,
+      qcDispositionNote: body.qcDispositionNote ? sanitizeText(body.qcDispositionNote, 180) : undefined,
+      isSupplementary: isSupplementary || undefined,
+      supplementaryNote,
       // Only persist preview data URL if within ~4 MB to keep JSON store snappy
       previewDataUrl: dataUrl && dataUrl.length < 5_500_000 ? dataUrl : undefined,
       parsedText,
       fields: [],
     };
+
+    // Dynamically populate semantic production/dispatch/QC quantities from spreadsheet text or remarks if present
+    if (
+      doc.category === 'production_register' ||
+      doc.category === 'delivery_challan' ||
+      doc.category === 'quality_inspection_report'
+    ) {
+      const resolved = resolveDocumentQuantities(doc);
+      if (doc.category === 'production_register') {
+        if (resolved.inputQuantity !== null) {
+          doc.inputQuantity = resolved.inputQuantity;
+          doc.inputUnit = resolved.inputUnit;
+        }
+        if (resolved.finishedOutputQuantity !== null) {
+          doc.finishedOutputQuantity = resolved.finishedOutputQuantity;
+          doc.finishedOutputUnit = resolved.finishedOutputUnit;
+        }
+        if (resolved.finishedOutputCount !== null) {
+          doc.finishedOutputCount = resolved.finishedOutputCount;
+          doc.finishedOutputCountUnit = resolved.finishedOutputCountUnit;
+        }
+        if (resolved.nominalUnitWeight !== null) {
+          doc.nominalUnitWeight = resolved.nominalUnitWeight;
+        }
+        if (resolved.processBalanceQuantity !== null) {
+          doc.processBalanceQuantity = resolved.processBalanceQuantity;
+          doc.processBalanceUnit = resolved.processBalanceUnit;
+        }
+        if (resolved.quantityMappingNeedsReview) {
+          doc.quantityMappingNeedsReview = true;
+          doc.quantityMappingNote = resolved.quantityMappingNote;
+        }
+      } else if (doc.category === 'delivery_challan' && resolved.dispatchedCount !== null) {
+        doc.dispatchedCount = resolved.dispatchedCount;
+        doc.dispatchedCountUnit = resolved.dispatchedCountUnit;
+      } else if (doc.category === 'quality_inspection_report') {
+        if (doc.inspectedCount === undefined && resolved.inspectedCount !== null) {
+          doc.inspectedCount = resolved.inspectedCount;
+          doc.qcCountUnit = resolved.qcCountUnit;
+        }
+        if (doc.acceptedCount === undefined && resolved.acceptedCount !== null) {
+          doc.acceptedCount = resolved.acceptedCount;
+          doc.qcCountUnit = resolved.qcCountUnit;
+        }
+        if (doc.heldCount === undefined && resolved.heldCount !== null) {
+          doc.heldCount = resolved.heldCount;
+          doc.qcCountUnit = resolved.qcCountUnit;
+        }
+        if (doc.inspectedWeight === undefined && resolved.inspectedWeight !== null) {
+          doc.inspectedWeight = resolved.inspectedWeight;
+          doc.qcWeightUnit = resolved.qcWeightUnit;
+        }
+        if (doc.acceptedWeight === undefined && resolved.acceptedWeight !== null) {
+          doc.acceptedWeight = resolved.acceptedWeight;
+          doc.qcWeightUnit = resolved.qcWeightUnit;
+        }
+        if (doc.heldWeight === undefined && resolved.heldWeight !== null) {
+          doc.heldWeight = resolved.heldWeight;
+          doc.qcWeightUnit = resolved.qcWeightUnit;
+        }
+        if (doc.qcWeightIsNominal === undefined && resolved.qcWeightIsNominal) {
+          doc.qcWeightIsNominal = true;
+        }
+        if (doc.quantity === undefined && resolved.inspectedWeight !== null) {
+          doc.quantity = resolved.inspectedWeight;
+          doc.unit = resolved.qcWeightUnit || 'kg';
+        }
+        if (!doc.qcDispositionNote && resolved.qcDispositionNote) {
+          doc.qcDispositionNote = resolved.qcDispositionNote;
+        }
+      }
+    }
 
     state.documents.unshift(doc);
     if (batchId) {
@@ -293,10 +622,10 @@ async function createApp() {
 
     appendAuditEvent(state, {
       actor: state.business.ownerName,
-      action: 'Document Uploaded',
+      action: isSupplementary ? 'Supplementary Evidence Added' : 'Document Uploaded',
       entityType: 'document',
       entityId: doc.id,
-      summary: `Uploaded ${doc.fileName}${batchId ? ` linked to batch ${batchId}` : ''}.`,
+      summary: `${isSupplementary ? 'Added supplementary evidence' : 'Uploaded'} ${doc.fileName} (${uploadSource}, session ${uploadSessionId})${batchId ? ` linked to batch ${batchId}` : ''}. Placed in Pending Reconciliation.`,
     });
     saveWorkspace(state);
     res.status(201).json({ document: doc, workspace: state });
@@ -326,6 +655,28 @@ async function createApp() {
           nextBatch.documentIds.push(doc.id);
         }
       }
+      // Keep live pending documents scoped to the target batch's active upload session
+      if (!isDemoDocument(doc) && isPendingReconciliation(doc)) {
+        doc.uploadSessionId = getOrCreateActiveUploadSession(state, doc.batchId);
+      }
+    }
+    if (typeof body.documentNumber === 'string') {
+      doc.documentNumber = sanitizeText(body.documentNumber, 80) || undefined;
+    }
+    if (typeof body.documentDate === 'string') {
+      doc.documentDate = sanitizeText(body.documentDate, 30) || undefined;
+    }
+    if (typeof body.partyName === 'string') {
+      doc.partyName = sanitizeText(body.partyName, 140) || undefined;
+    }
+    if (typeof body.poNumber === 'string') {
+      doc.poNumber = sanitizeText(body.poNumber, 80) || undefined;
+    }
+    if (typeof body.quantity === 'number' && !Number.isNaN(body.quantity)) {
+      doc.quantity = body.quantity;
+    }
+    if (typeof body.unit === 'string') {
+      doc.unit = sanitizeText(body.unit, 30) || undefined;
     }
     if (typeof body.processingStatus === 'string') {
       const allowed = ['uploaded', 'processing', 'extracted', 'needs_review', 'verified', 'error'];
@@ -339,6 +690,74 @@ async function createApp() {
       entityType: 'document',
       entityId: doc.id,
       summary: `Updated metadata on ${doc.fileName}.`,
+    });
+    saveWorkspace(state);
+    res.json({ document: doc, workspace: state });
+  });
+
+  // Explicit human verification / rejection on a document (separate from reconciliation completion!)
+  app.post('/api/documents/:id/verify', (req, res) => {
+    const state = loadWorkspace();
+    const doc = state.documents.find((d) => d.id === req.params.id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+    const { action, note } = req.body ?? {};
+    const cleanNote = sanitizeText(note, 300);
+
+    if (action === 'verify') {
+      doc.humanReviewStatus = 'verified_by_user';
+      doc.processingStatus = 'verified';
+      if (!isDemoDocument(doc) && isReconciliationCompleted(doc)) {
+        doc.reconciliationStatus = 'verified_by_user';
+      }
+    } else if (action === 'reject') {
+      doc.humanReviewStatus = 'rejected_by_user';
+      doc.processingStatus = 'needs_review';
+      if (!isDemoDocument(doc) && isReconciliationCompleted(doc)) {
+        doc.reconciliationStatus = 'rejected_by_user';
+      }
+    } else {
+      res.status(400).json({ error: 'Invalid verification action. Use verify or reject.' });
+      return;
+    }
+
+    appendAuditEvent(state, {
+      actor: state.business.ownerName,
+      action: action === 'verify' ? 'Document Verified' : 'Document Rejected',
+      entityType: 'document',
+      entityId: doc.id,
+      summary: `${action === 'verify' ? 'Human-verified' : 'Rejected'} ${doc.fileName}.${cleanNote ? ` Note: ${cleanNote}` : ''}`,
+    });
+    saveWorkspace(state);
+    res.json({ document: doc, workspace: state });
+  });
+
+  // Explicitly reopen a completed live document for a fresh reconciliation cycle
+  app.post('/api/documents/:id/reopen-reconciliation', (req, res) => {
+    const state = loadWorkspace();
+    const doc = state.documents.find((d) => d.id === req.params.id);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+    if (isDemoDocument(doc)) {
+      res.status(400).json({ error: 'Demonstration/historical records cannot be reopened into live reconciliation.' });
+      return;
+    }
+    const nextSessionId = getOrCreateActiveUploadSession(state, doc.batchId);
+    doc.reconciliationStatus = 'pending_reconciliation';
+    doc.uploadSessionId = nextSessionId;
+    doc.reconciliationRunId = undefined;
+    doc.reconciliationCompletedAt = undefined;
+
+    appendAuditEvent(state, {
+      actor: state.business.ownerName,
+      action: 'Document Reopened for Reconciliation',
+      entityType: 'document',
+      entityId: doc.id,
+      summary: `Moved ${doc.fileName} back to Pending Reconciliation (session ${nextSessionId}).`,
     });
     saveWorkspace(state);
     res.json({ document: doc, workspace: state });
@@ -405,6 +824,102 @@ async function createApp() {
         const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
         if (!Number.isNaN(parsed)) doc.quantity = parsed;
       }
+      if (field.key === 'inputQuantity') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.inputQuantity = parsed;
+          if (!doc.inputUnit) doc.inputUnit = doc.unit || 'kg';
+        }
+      }
+      if (field.key === 'finishedOutputQuantity') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.finishedOutputQuantity = parsed;
+          doc.quantity = parsed;
+          if (!doc.finishedOutputUnit) doc.finishedOutputUnit = doc.unit || 'kg';
+          doc.quantityMappingNeedsReview = false;
+          doc.quantityMappingNote = undefined;
+        }
+      }
+      if (field.key === 'finishedOutputCount' || field.key === 'pieceCount') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          if (doc.category === 'delivery_challan') {
+            doc.dispatchedCount = parsed;
+            doc.dispatchedCountUnit = 'pcs';
+          } else {
+            doc.finishedOutputCount = parsed;
+            doc.finishedOutputCountUnit = 'pcs';
+          }
+        }
+      }
+      if (field.key === 'dispatchedCount') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.dispatchedCount = parsed;
+          doc.dispatchedCountUnit = 'pcs';
+        }
+      }
+      if (field.key === 'nominalUnitWeight') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) doc.nominalUnitWeight = parsed;
+      }
+      if (field.key === 'processBalanceQuantity') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.processBalanceQuantity = parsed;
+          if (!doc.processBalanceUnit) doc.processBalanceUnit = doc.finishedOutputUnit || doc.unit || 'kg';
+        }
+      }
+      if (field.key === 'inspectedCount' || field.key === 'presentedCount') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.inspectedCount = parsed;
+          if (!doc.qcCountUnit) doc.qcCountUnit = 'pcs';
+        }
+      }
+      if (field.key === 'acceptedCount') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.acceptedCount = parsed;
+          if (!doc.qcCountUnit) doc.qcCountUnit = 'pcs';
+        }
+      }
+      if (field.key === 'heldCount') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.heldCount = parsed;
+          if (!doc.qcCountUnit) doc.qcCountUnit = 'pcs';
+        }
+      }
+      if (field.key === 'inspectedWeight' || field.key === 'presentedWeight') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.inspectedWeight = parsed;
+          if (!doc.qcWeightUnit) doc.qcWeightUnit = 'kg';
+          if (doc.category === 'quality_inspection_report') {
+            doc.quantity = parsed;
+            if (!doc.unit) doc.unit = doc.qcWeightUnit;
+          }
+        }
+      }
+      if (field.key === 'acceptedWeight') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.acceptedWeight = parsed;
+          if (!doc.qcWeightUnit) doc.qcWeightUnit = 'kg';
+        }
+      }
+      if (field.key === 'heldWeight') {
+        const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
+        if (!Number.isNaN(parsed)) {
+          doc.heldWeight = parsed;
+          if (!doc.qcWeightUnit) doc.qcWeightUnit = 'kg';
+        }
+      }
+      if (field.key === 'qcDispositionNote') {
+        doc.qcDispositionNote = nextVal;
+      }
       if (field.key === 'totalValue') {
         const parsed = Number.parseFloat(nextVal.replace(/[^\d.-]/g, ''));
         if (!Number.isNaN(parsed)) doc.totalValue = parsed;
@@ -426,8 +941,15 @@ async function createApp() {
       doc.fields.every((f) => f.verificationStatus === 'confirmed' || f.verificationStatus === 'edited');
     if (allConfirmedOrEdited) {
       doc.processingStatus = 'verified';
+      doc.humanReviewStatus = 'verified_by_user';
+      if (!isDemoDocument(doc) && isReconciliationCompleted(doc)) {
+        doc.reconciliationStatus = 'verified_by_user';
+      }
     } else if (hasPending) {
       doc.processingStatus = 'needs_review';
+      if (doc.humanReviewStatus === 'verified_by_user') {
+        doc.humanReviewStatus = 'pending';
+      }
     }
 
     appendAuditEvent(state, {
@@ -510,13 +1032,13 @@ async function createApp() {
 
       inputBlocks.push({
         type: 'text',
-        text: `Analyze this manufacturing business document carefully. Classify it accurately and extract key fields. NEVER fabricate or guess unreadable/missing values—leave missing values as empty strings and set confidence to "uncertain" or "missing" with a brief extractionNote explaining why a human should review it.`,
+        text: `Analyze this manufacturing business document carefully. Classify it accurately and extract key fields. For Production Registers, ALWAYS distinguish raw material input issued (inputQuantity / inputUnit) from finished production output weight (finishedOutputQuantity / finishedOutputUnit), finished piece count (finishedOutputCount / finishedOutputCountUnit), nominal unit weight per piece (nominalUnitWeight), and process balance (processBalanceQuantity / processBalanceUnit). NEVER substitute input quantity for finished output quantity. For Delivery Challans, also extract dispatched piece count (dispatchedCount / dispatchedCountUnit) when present. For Quality Inspection Reports, keep PRESENTED, ACCEPTED, and HELD quantities strictly separate (both counts and weights): extract inspectedCount, acceptedCount, heldCount, qcCountUnit (usually "pcs"), inspectedWeight (presented weight), acceptedWeight, heldWeight, qcWeightUnit (usually "kg"), qcWeightIsNominal (true when weights are nominal/derived from unit weight), nominalUnitWeight if stated, and neutral disposition reason (qcDispositionNote, e.g. "dimensional rework"). Set scalar quantity to the PRESENTED weight (inspectedWeight), NEVER substitute accepted quantity/weight for presented quantity/weight. NEVER label held units as unexplained loss, scrap, or defect unless explicitly stated. NEVER fabricate or guess unreadable/missing values—leave missing values as empty strings and set confidence to "uncertain" or "missing" with a brief extractionNote explaining why a human should review it.`,
       });
 
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         system_instruction:
-          'You are an evidence extraction assistant for manufacturing MSMEs in Tamil Nadu, India. Extract only information visibly present in the document. Flag anything unclear, handwritten, or missing for human review. Never mark uncertain fields as verified.',
+          'You are an evidence extraction assistant for manufacturing MSMEs in Tamil Nadu, India. Extract only information visibly present in the document. On Production Registers, keep input material issued strictly separate from finished production output. Flag anything unclear, handwritten, or missing for human review. Never mark uncertain fields as verified.',
         input: inputBlocks as never,
         store: false,
         response_format: {
@@ -537,6 +1059,27 @@ async function createApp() {
               materialDescription: { type: 'string' },
               quantity: { type: 'number' },
               unit: { type: 'string' },
+              inputQuantity: { type: 'number' },
+              inputUnit: { type: 'string' },
+              finishedOutputQuantity: { type: 'number' },
+              finishedOutputUnit: { type: 'string' },
+              finishedOutputCount: { type: 'number' },
+              finishedOutputCountUnit: { type: 'string' },
+              nominalUnitWeight: { type: 'number' },
+              processBalanceQuantity: { type: 'number' },
+              processBalanceUnit: { type: 'string' },
+              dispatchedCount: { type: 'number' },
+              dispatchedCountUnit: { type: 'string' },
+              inspectedCount: { type: 'number' },
+              acceptedCount: { type: 'number' },
+              heldCount: { type: 'number' },
+              qcCountUnit: { type: 'string' },
+              inspectedWeight: { type: 'number' },
+              acceptedWeight: { type: 'number' },
+              heldWeight: { type: 'number' },
+              qcWeightUnit: { type: 'string' },
+              qcWeightIsNominal: { type: 'boolean' },
+              qcDispositionNote: { type: 'string' },
               totalValue: { type: 'number' },
               remarks: { type: 'string' },
               fields: {
@@ -574,6 +1117,27 @@ async function createApp() {
         materialDescription?: string;
         quantity?: number;
         unit?: string;
+        inputQuantity?: number;
+        inputUnit?: string;
+        finishedOutputQuantity?: number;
+        finishedOutputUnit?: string;
+        finishedOutputCount?: number;
+        finishedOutputCountUnit?: string;
+        nominalUnitWeight?: number;
+        processBalanceQuantity?: number;
+        processBalanceUnit?: string;
+        dispatchedCount?: number;
+        dispatchedCountUnit?: string;
+        inspectedCount?: number;
+        acceptedCount?: number;
+        heldCount?: number;
+        qcCountUnit?: string;
+        inspectedWeight?: number;
+        acceptedWeight?: number;
+        heldWeight?: number;
+        qcWeightUnit?: string;
+        qcWeightIsNominal?: boolean;
+        qcDispositionNote?: string;
         totalValue?: number;
         remarks?: string;
         fields: Array<{
@@ -596,6 +1160,59 @@ async function createApp() {
       if (parsed.materialDescription) doc.materialDescription = parsed.materialDescription;
       if (typeof parsed.quantity === 'number' && !Number.isNaN(parsed.quantity)) doc.quantity = parsed.quantity;
       if (parsed.unit) doc.unit = parsed.unit;
+      if (typeof parsed.inputQuantity === 'number' && !Number.isNaN(parsed.inputQuantity)) {
+        doc.inputQuantity = parsed.inputQuantity;
+        doc.inputUnit = parsed.inputUnit || parsed.unit || doc.unit || 'kg';
+      }
+      if (typeof parsed.finishedOutputQuantity === 'number' && !Number.isNaN(parsed.finishedOutputQuantity)) {
+        doc.finishedOutputQuantity = parsed.finishedOutputQuantity;
+        doc.finishedOutputUnit = parsed.finishedOutputUnit || parsed.unit || doc.unit || 'kg';
+      }
+      if (typeof parsed.finishedOutputCount === 'number' && !Number.isNaN(parsed.finishedOutputCount)) {
+        doc.finishedOutputCount = parsed.finishedOutputCount;
+        doc.finishedOutputCountUnit = parsed.finishedOutputCountUnit || 'pcs';
+      }
+      if (typeof parsed.nominalUnitWeight === 'number' && !Number.isNaN(parsed.nominalUnitWeight)) {
+        doc.nominalUnitWeight = parsed.nominalUnitWeight;
+      }
+      if (typeof parsed.processBalanceQuantity === 'number' && !Number.isNaN(parsed.processBalanceQuantity)) {
+        doc.processBalanceQuantity = parsed.processBalanceQuantity;
+        doc.processBalanceUnit = parsed.processBalanceUnit || parsed.finishedOutputUnit || parsed.unit || 'kg';
+      }
+      if (typeof parsed.dispatchedCount === 'number' && !Number.isNaN(parsed.dispatchedCount)) {
+        doc.dispatchedCount = parsed.dispatchedCount;
+        doc.dispatchedCountUnit = parsed.dispatchedCountUnit || 'pcs';
+      }
+      if (typeof parsed.inspectedCount === 'number' && !Number.isNaN(parsed.inspectedCount)) {
+        doc.inspectedCount = parsed.inspectedCount;
+        doc.qcCountUnit = parsed.qcCountUnit || 'pcs';
+      }
+      if (typeof parsed.acceptedCount === 'number' && !Number.isNaN(parsed.acceptedCount)) {
+        doc.acceptedCount = parsed.acceptedCount;
+        doc.qcCountUnit = parsed.qcCountUnit || 'pcs';
+      }
+      if (typeof parsed.heldCount === 'number' && !Number.isNaN(parsed.heldCount)) {
+        doc.heldCount = parsed.heldCount;
+        doc.qcCountUnit = parsed.qcCountUnit || 'pcs';
+      }
+      if (typeof parsed.inspectedWeight === 'number' && !Number.isNaN(parsed.inspectedWeight)) {
+        doc.inspectedWeight = parsed.inspectedWeight;
+        doc.qcWeightUnit = parsed.qcWeightUnit || 'kg';
+      }
+      if (typeof parsed.acceptedWeight === 'number' && !Number.isNaN(parsed.acceptedWeight)) {
+        doc.acceptedWeight = parsed.acceptedWeight;
+        doc.qcWeightUnit = parsed.qcWeightUnit || 'kg';
+      }
+      if (typeof parsed.heldWeight === 'number' && !Number.isNaN(parsed.heldWeight)) {
+        doc.heldWeight = parsed.heldWeight;
+        doc.qcWeightUnit = parsed.qcWeightUnit || 'kg';
+      }
+      if (typeof parsed.qcWeightIsNominal === 'boolean') {
+        doc.qcWeightIsNominal = parsed.qcWeightIsNominal;
+      }
+      if (parsed.qcDispositionNote) {
+        doc.qcDispositionNote = sanitizeText(parsed.qcDispositionNote, 180);
+      }
       if (typeof parsed.totalValue === 'number' && !Number.isNaN(parsed.totalValue)) doc.totalValue = parsed.totalValue;
       if (parsed.remarks) doc.remarks = parsed.remarks;
 
@@ -614,11 +1231,88 @@ async function createApp() {
       }));
 
       doc.fields = mappedFields;
+      // Validate semantic production/dispatch/QC quantities deterministically (flag ambiguity for human review)
+      if (
+        doc.category === 'production_register' ||
+        doc.category === 'delivery_challan' ||
+        doc.category === 'quality_inspection_report'
+      ) {
+        const resolved = resolveDocumentQuantities(doc);
+        if (doc.category === 'production_register') {
+          if (doc.inputQuantity === undefined && resolved.inputQuantity !== null) {
+            doc.inputQuantity = resolved.inputQuantity;
+            doc.inputUnit = resolved.inputUnit;
+          }
+          if (doc.finishedOutputQuantity === undefined && resolved.finishedOutputQuantity !== null) {
+            doc.finishedOutputQuantity = resolved.finishedOutputQuantity;
+            doc.finishedOutputUnit = resolved.finishedOutputUnit;
+          }
+          if (doc.finishedOutputCount === undefined && resolved.finishedOutputCount !== null) {
+            doc.finishedOutputCount = resolved.finishedOutputCount;
+            doc.finishedOutputCountUnit = resolved.finishedOutputCountUnit;
+          }
+          if (doc.nominalUnitWeight === undefined && resolved.nominalUnitWeight !== null) {
+            doc.nominalUnitWeight = resolved.nominalUnitWeight;
+          }
+          if (doc.processBalanceQuantity === undefined && resolved.processBalanceQuantity !== null) {
+            doc.processBalanceQuantity = resolved.processBalanceQuantity;
+            doc.processBalanceUnit = resolved.processBalanceUnit;
+          }
+          doc.quantityMappingNeedsReview = resolved.quantityMappingNeedsReview;
+          doc.quantityMappingNote = resolved.quantityMappingNote;
+          // Keep doc.quantity aligned with finished output when known (never silently overwrite with input)
+          if (resolved.finishedOutputQuantity !== null) {
+            doc.quantity = resolved.finishedOutputQuantity;
+            doc.unit = resolved.finishedOutputUnit;
+          }
+        } else if (doc.category === 'delivery_challan' && doc.dispatchedCount === undefined && resolved.dispatchedCount !== null) {
+          doc.dispatchedCount = resolved.dispatchedCount;
+          doc.dispatchedCountUnit = resolved.dispatchedCountUnit;
+        } else if (doc.category === 'quality_inspection_report') {
+          if (doc.inspectedCount === undefined && resolved.inspectedCount !== null) {
+            doc.inspectedCount = resolved.inspectedCount;
+            doc.qcCountUnit = resolved.qcCountUnit;
+          }
+          if (doc.acceptedCount === undefined && resolved.acceptedCount !== null) {
+            doc.acceptedCount = resolved.acceptedCount;
+            doc.qcCountUnit = resolved.qcCountUnit;
+          }
+          if (doc.heldCount === undefined && resolved.heldCount !== null) {
+            doc.heldCount = resolved.heldCount;
+            doc.qcCountUnit = resolved.qcCountUnit;
+          }
+          if (doc.inspectedWeight === undefined && resolved.inspectedWeight !== null) {
+            doc.inspectedWeight = resolved.inspectedWeight;
+            doc.qcWeightUnit = resolved.qcWeightUnit;
+          }
+          if (doc.acceptedWeight === undefined && resolved.acceptedWeight !== null) {
+            doc.acceptedWeight = resolved.acceptedWeight;
+            doc.qcWeightUnit = resolved.qcWeightUnit;
+          }
+          if (doc.heldWeight === undefined && resolved.heldWeight !== null) {
+            doc.heldWeight = resolved.heldWeight;
+            doc.qcWeightUnit = resolved.qcWeightUnit;
+          }
+          if (doc.qcWeightIsNominal === undefined && resolved.qcWeightIsNominal) {
+            doc.qcWeightIsNominal = true;
+          }
+          // Align scalar quantity on QC reports with presented weight (never accepted weight)
+          if (resolved.inspectedWeight !== null) {
+            doc.quantity = resolved.inspectedWeight;
+            doc.unit = resolved.qcWeightUnit || 'kg';
+          }
+          if (!doc.qcDispositionNote && resolved.qcDispositionNote) {
+            doc.qcDispositionNote = resolved.qcDispositionNote;
+          }
+        }
+      }
+
       doc.aiProcessed = true;
       doc.extractionError = undefined;
-      doc.processingStatus = mappedFields.some((f) => f.verificationStatus === 'needs_review')
-        ? 'needs_review'
-        : 'extracted';
+      doc.processingStatus =
+        doc.quantityMappingNeedsReview || mappedFields.some((f) => f.verificationStatus === 'needs_review')
+          ? 'needs_review'
+          : 'extracted';
 
       appendAuditEvent(state, {
         actor: 'LotLink AI (Gemini)',
@@ -638,7 +1332,404 @@ async function createApp() {
     }
   });
 
-  // Evidence reconciliation with Gemini semantic matching + deterministic checks
+  // Controlled scoped reconciliation for live upload sessions (supports supplementary evidence re-reconciliation)
+  app.post('/api/reconciliation/run', async (req, res) => {
+    const state = loadWorkspace();
+    const { batchId, uploadSessionId, includeAiExplanation, includeCompletedInSession } = req.body ?? {};
+    const targetBatch = state.batches.find((b) => b.id === batchId);
+    if (!targetBatch) {
+      res.status(404).json({ error: 'Selected batch not found.' });
+      return;
+    }
+
+    const requestedSessionId =
+      typeof uploadSessionId === 'string' && uploadSessionId.trim() ? uploadSessionId.trim() : undefined;
+
+    // Determine session scope: when reconciling a specific session (e.g. after adding supplementary QC evidence),
+    // include ALL non-demo live documents in that exact session (both previously reconciled and pending supplementary docs).
+    const allLiveInBatch = state.documents.filter((d) => {
+      if (isDemoDocument(d)) return false;
+      return d.batchId === targetBatch.id || targetBatch.documentIds.includes(d.id);
+    });
+
+    const pendingInScope = allLiveInBatch.filter((d) => {
+      if (!isPendingReconciliation(d)) return false;
+      if (requestedSessionId) return d.uploadSessionId === requestedSessionId;
+      return true;
+    });
+
+    const sessionId =
+      requestedSessionId ||
+      pendingInScope[0]?.uploadSessionId ||
+      allLiveInBatch[0]?.uploadSessionId ||
+      getOrCreateActiveUploadSession(state, targetBatch.id);
+
+    const includeCompleted = includeCompletedInSession !== false;
+    const eligibleDocs = includeCompleted
+      ? allLiveInBatch.filter((d) => d.uploadSessionId === sessionId)
+      : pendingInScope;
+
+    if (eligibleDocs.length === 0) {
+      res.json({
+        skipped: true,
+        reason: 'No newly uploaded documents are awaiting reconciliation for this batch.',
+        workspace: state,
+      });
+      return;
+    }
+
+    const liveChain = computeBatchQuantityChain(targetBatch, eligibleDocs, 'live');
+    const fingerprint = computeScopeFingerprint(targetBatch.id, eligibleDocs);
+    const existingActiveRun = (state.reconciliationRuns || []).find(
+      (r) =>
+        !r.isSuperseded &&
+        r.batchId === targetBatch.id &&
+        r.uploadSessionId === sessionId &&
+        r.fingerprint === fingerprint &&
+        r.logicVersion === RECONCILIATION_LOGIC_VERSION
+    );
+
+    // Check if any unverified live relationship in this session has stale quantity deltas (e.g. old 95 -> 88 kg or pre-v3 QC semantics)
+    const prodStage = liveChain.find((s) => s.stage === 'Production Register');
+    const qcStage = liveChain.find((s) => s.stage === 'Quality Inspection');
+    const deliveryStage = liveChain.find((s) => s.stage === 'Delivery Challan');
+    const hasStaleRelationship = state.relationships.some((r) => {
+      if (r.batchId !== targetBatch.id || r.scope !== 'live' || r.status === 'verified_by_user') return false;
+      if (r.uploadSessionId && r.uploadSessionId !== sessionId) return false;
+      if (r.kind === 'production_to_delivery' && prodStage?.finishedOutputQuantity !== null && prodStage?.finishedOutputQuantity !== undefined) {
+        if (r.quantityDelta && r.quantityDelta.fromValue !== prodStage.finishedOutputQuantity) return true;
+        if (/\b95\s*kg\s*(?:→|->|to)\s*88\s*kg|\b7\s*kg\b/i.test(r.rationale) && prodStage.finishedOutputQuantity === 90) return true;
+        if (deliveryStage?.explainedByQcHeld && !/qc|rework|held/i.test(r.rationale)) return true;
+      }
+      if (r.kind === 'production_to_quality' && qcStage?.inspectedWeight !== null && qcStage?.inspectedWeight !== undefined && !r.quantityDelta) {
+        return true;
+      }
+      if (r.kind === 'quality_to_delivery' && qcStage?.acceptedWeight !== null && qcStage?.acceptedWeight !== undefined) {
+        if (!r.quantityDelta) return true;
+        if (r.quantityDelta.fromValue !== qcStage.acceptedWeight) return true;
+      }
+      return false;
+    });
+
+    if (existingActiveRun && pendingInScope.length === 0 && !hasStaleRelationship) {
+      res.json({
+        skippedDuplicate: true,
+        run: existingActiveRun,
+        findings: state.findings.filter((f) => f.reconciliationRunId === existingActiveRun.id),
+        workspace: state,
+      });
+      return;
+    }
+
+    const startedAt = new Date().toISOString();
+    const runId = `REC-${new Date().getFullYear()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const supplementaryDocumentIds = eligibleDocs
+      .filter((d) => d.isSupplementary || isPendingReconciliation(d))
+      .map((d) => d.id);
+
+    // 1. Deterministic cross-document checks strictly within the live session (+ read-only duplicate check)
+    const runFindings = runScopedLiveReconciliation(state, targetBatch, eligibleDocs, runId, sessionId);
+    const hasDiscrepancies = runFindings.length > 0;
+
+    // 2. Build fresh canonical relationships strictly from current run's structured values (never reuse stale descriptions!)
+    const canonicalRelationships = buildCanonicalChainRelationships(
+      targetBatch,
+      eligibleDocs,
+      liveChain,
+      runId,
+      sessionId
+    );
+    const canonicalPairKey = (a?: string, b?: string) => [a || '', b || ''].sort().join('::');
+    const canonicalPairSet = new Set(
+      canonicalRelationships.map((r) => canonicalPairKey(r.sourceDocumentId, r.targetDocumentId))
+    );
+
+    let addedRelationships = 0;
+    let refreshedRelationships = 0;
+    for (const cRel of canonicalRelationships) {
+      const existing = state.relationships.find(
+        (r) =>
+          r.batchId === targetBatch.id &&
+          r.scope === 'live' &&
+          canonicalPairKey(r.sourceDocumentId, r.targetDocumentId) ===
+            canonicalPairKey(cRel.sourceDocumentId, cRel.targetDocumentId)
+      );
+      if (existing) {
+        if (existing.status === 'verified_by_user') {
+          // Preserve human verification decisions and audit linkage intact
+          continue;
+        }
+        // Replace stale title/rationale/deltas with canonical structured output from current run
+        existing.kind = cRel.kind;
+        existing.title = cRel.title;
+        existing.rationale = cRel.rationale;
+        existing.origin = cRel.origin;
+        existing.uploadSessionId = sessionId;
+        existing.reconciliationRunId = runId;
+        existing.status = cRel.status;
+        existing.quantityDelta = cRel.quantityDelta;
+        existing.pieceCountDelta = cRel.pieceCountDelta;
+        refreshedRelationships++;
+      } else {
+        state.relationships.push(cRel);
+        addedRelationships++;
+      }
+    }
+
+    // 3. Optional Gemini AI explanation & extra non-canonical semantic link suggestions strictly over the session docs
+    let aiExplanation: string | undefined;
+    let aiReviewQuestions: string[] | undefined;
+    let aiModel: string | undefined;
+    let aiStatusNote: string | undefined;
+
+    if (includeAiExplanation !== false) {
+      if (!isGeminiConfigured()) {
+        aiStatusNote = 'Gemini API key not configured; deterministic validation completed without AI explanation.';
+      } else {
+        try {
+          const ai = getGeminiClient();
+          const promptPayload = {
+            batch: {
+              code: targetBatch.batchCode,
+              finishedProduct: targetBatch.productName,
+              rawMaterial: targetBatch.rawMaterial,
+            },
+            uploadSessionId: sessionId,
+            documents: eligibleDocs.map((d) => ({
+              id: d.id,
+              fileName: d.fileName,
+              category: d.category,
+              number: d.documentNumber,
+              date: d.documentDate,
+              party: d.partyName,
+              po: d.poNumber,
+              material: d.materialDescription,
+              quantity: d.quantity,
+              unit: d.unit,
+              inputQuantity: d.inputQuantity,
+              inputUnit: d.inputUnit,
+              finishedOutputQuantity: d.finishedOutputQuantity,
+              finishedOutputUnit: d.finishedOutputUnit,
+              finishedOutputCount: d.finishedOutputCount,
+              finishedOutputCountUnit: d.finishedOutputCountUnit,
+              nominalUnitWeight: d.nominalUnitWeight,
+              processBalanceQuantity: d.processBalanceQuantity,
+              processBalanceUnit: d.processBalanceUnit,
+              dispatchedCount: d.dispatchedCount,
+              dispatchedCountUnit: d.dispatchedCountUnit,
+              inspectedCount: d.inspectedCount,
+              acceptedCount: d.acceptedCount,
+              heldCount: d.heldCount,
+              qcCountUnit: d.qcCountUnit,
+              inspectedWeight: d.inspectedWeight,
+              acceptedWeight: d.acceptedWeight,
+              heldWeight: d.heldWeight,
+              qcWeightUnit: d.qcWeightUnit,
+              qcWeightIsNominal: d.qcWeightIsNominal,
+              qcDispositionNote: d.qcDispositionNote,
+              isSupplementary: d.isSupplementary,
+              quantityMappingNeedsReview: d.quantityMappingNeedsReview,
+              remarks: d.remarks,
+            })),
+            deterministicFindings: runFindings.map((f) => ({
+              type: f.type,
+              severity: f.severity,
+              title: f.title,
+              description: f.description,
+              metric: f.metricLabel,
+            })),
+            quantityChain: liveChain,
+            canonicalRelationships: canonicalRelationships.map((r) => ({
+              title: r.title,
+              rationale: r.rationale,
+              quantityDelta: r.quantityDelta,
+              pieceCountDelta: r.pieceCountDelta,
+            })),
+          };
+
+          const interaction = await ai.interactions.create({
+            model: 'gemini-helium',
+            system_instruction:
+              'You are an evidence reconciliation assistant for manufacturing MSMEs. Explain ONLY the supplied uploaded session documents, deterministic findings, and canonicalRelationships in plain, neutral language. Explicitly distinguish raw material (batch.rawMaterial) from finished product (batch.finishedProduct). Strictly follow the supplied quantityChain and exact comparison endpoints: (1) Job-Work material issued vs Production Register inputQuantity; (2) Production Register finishedOutputQuantity & piece count vs Quality Inspection PRESENTED quantity & weight (never substitute accepted quantity/weight for presented quantity/weight); (3) Quality Inspection ACCEPTED quantity & weight vs Delivery Challan dispatched quantity & weight; (4) Production Register finishedOutputQuantity & piece count vs Delivery Challan dispatched quantity & weight (NEVER mislabel Production -> Delivery as QC -> Delivery). Keep QC presented, accepted, and held quantities (and nominal weights) separate. When a Production -> Delivery difference is explained by QC-held units (e.g. dimensional rework), describe it neutrally as explained by QC disposition — NEVER classify it as unexplained loss, scrap, or defect. Never mention or invent external/historical records.',
+            input: `Provide neutral explanations and suggested links strictly for this uploaded batch session:\n${JSON.stringify(promptPayload, null, 2)}`,
+            store: false,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  overallExplanation: { type: 'string' },
+                  suggestedLinks: {
+                    type: 'array',
+                    items: {
+                      type: 'object',
+                      properties: {
+                        sourceDocumentId: { type: 'string' },
+                        targetDocumentId: { type: 'string' },
+                        title: { type: 'string' },
+                        rationale: { type: 'string' },
+                      },
+                      required: ['sourceDocumentId', 'targetDocumentId', 'title', 'rationale'],
+                    },
+                  },
+                  reviewQuestions: {
+                    type: 'array',
+                    items: { type: 'string' },
+                  },
+                },
+                required: ['overallExplanation', 'suggestedLinks', 'reviewQuestions'],
+              },
+            },
+          });
+
+          const parsed = JSON.parse(interaction.output_text?.trim() || '{}') as {
+            overallExplanation?: string;
+            suggestedLinks?: Array<{
+              sourceDocumentId: string;
+              targetDocumentId: string;
+              title: string;
+              rationale: string;
+            }>;
+            reviewQuestions?: string[];
+          };
+          aiExplanation = parsed.overallExplanation ? sanitizeText(parsed.overallExplanation, 1500) : undefined;
+          aiReviewQuestions = Array.isArray(parsed.reviewQuestions)
+            ? parsed.reviewQuestions.slice(0, 6).map((q) => sanitizeText(q, 240)).filter(Boolean)
+            : undefined;
+          aiModel = 'Gemini Helium';
+
+          const eligibleIds = new Set(eligibleDocs.map((d) => d.id));
+          for (const link of parsed.suggestedLinks || []) {
+            if (!eligibleIds.has(link.sourceDocumentId) || !eligibleIds.has(link.targetDocumentId)) continue;
+            if (link.sourceDocumentId === link.targetDocumentId) continue;
+            const pairKey = canonicalPairKey(link.sourceDocumentId, link.targetDocumentId);
+            // Never overwrite or duplicate canonical deterministic chain links with freeform AI prose
+            if (canonicalPairSet.has(pairKey)) continue;
+            const exists = state.relationships.find(
+              (r) =>
+                r.batchId === targetBatch.id &&
+                r.scope === 'live' &&
+                canonicalPairKey(r.sourceDocumentId, r.targetDocumentId) === pairKey
+            );
+            if (!exists) {
+              state.relationships.push({
+                id: generateId('rel'),
+                batchId: targetBatch.id,
+                sourceDocumentId: link.sourceDocumentId,
+                targetDocumentId: link.targetDocumentId,
+                kind: 'semantic_match',
+                title: sanitizeText(link.title, 120),
+                rationale: sanitizeText(link.rationale, 350),
+                origin: 'ai',
+                scope: 'live',
+                uploadSessionId: sessionId,
+                reconciliationRunId: runId,
+                // Never auto-verified!
+                status: 'ai_suggested',
+              });
+              addedRelationships++;
+            } else if (exists.status !== 'verified_by_user' && exists.origin === 'ai') {
+              exists.title = sanitizeText(link.title, 120);
+              exists.rationale = sanitizeText(link.rationale, 350);
+              exists.reconciliationRunId = runId;
+              exists.uploadSessionId = sessionId;
+              refreshedRelationships++;
+            }
+          }
+        } catch (err) {
+          const classified = classifyGeminiError(err);
+          aiStatusNote = `Deterministic checks completed. AI explanation unavailable: ${classified.message}`;
+        }
+      }
+    }
+
+    const completedAt = new Date().toISOString();
+    const runStatus: ReconciliationRun['status'] = hasDiscrepancies
+      ? 'completed_discrepancies_detected'
+      : 'completed_no_discrepancies';
+
+    // Persist new live findings without duplicating existing finding IDs
+    const existingFindingIds = new Set(state.findings.map((f) => f.id));
+    for (const f of runFindings) {
+      if (!existingFindingIds.has(f.id)) {
+        state.findings.push(f);
+      }
+    }
+
+    // Update reconciliation status on eligible docs while strictly PRESERVING humanReviewStatus and verified_by_user!
+    for (const doc of eligibleDocs) {
+      if (doc.humanReviewStatus === 'verified_by_user' && doc.reconciliationStatus === 'verified_by_user') {
+        doc.reconciliationRunId = runId;
+        doc.reconciliationCompletedAt = completedAt;
+        continue;
+      }
+      doc.reconciliationStatus = runStatus;
+      doc.reconciliationRunId = runId;
+      doc.reconciliationCompletedAt = completedAt;
+      if (!doc.humanReviewStatus) {
+        doc.humanReviewStatus = 'pending';
+      }
+    }
+
+    const run: ReconciliationRun = {
+      id: runId,
+      batchId: targetBatch.id,
+      batchCode: targetBatch.batchCode,
+      uploadSessionId: sessionId,
+      documentIds: eligibleDocs.map((d) => d.id),
+      startedAt,
+      completedAt,
+      status: runStatus,
+      discrepancyCount: runFindings.length,
+      hasDiscrepancies,
+      aiExplanation,
+      aiReviewQuestions,
+      aiModel,
+      aiStatusNote,
+      fingerprint,
+      triggeredBy: state.business.ownerName,
+      logicVersion: RECONCILIATION_LOGIC_VERSION,
+      supplementaryDocumentIds: supplementaryDocumentIds.length > 0 ? supplementaryDocumentIds : undefined,
+    };
+
+    if (!Array.isArray(state.reconciliationRuns)) state.reconciliationRuns = [];
+    // Preserve prior runs as historical evidence; mark any prior overlapping non-superseded run for this batch/session as superseded
+    const runDocSet = new Set(run.documentIds);
+    for (const prevRun of state.reconciliationRuns) {
+      if (
+        !prevRun.isSuperseded &&
+        prevRun.batchId === targetBatch.id &&
+        (prevRun.uploadSessionId === sessionId || prevRun.documentIds.some((id) => runDocSet.has(id)))
+      ) {
+        prevRun.isSuperseded = true;
+        prevRun.supersededByRunId = runId;
+      }
+    }
+    state.reconciliationRuns.unshift(run);
+
+    // Clear active upload session for this batch so future unrelated uploads start a fresh session
+    clearActiveUploadSession(state, targetBatch.id);
+
+    appendAuditEvent(state, {
+      actor: state.business.ownerName,
+      action: supplementaryDocumentIds.length > 0 ? 'Supplementary Reconciliation Completed' : 'Scoped Reconciliation Completed',
+      entityType: 'batch',
+      entityId: targetBatch.id,
+      summary: `Reconciled ${eligibleDocs.length} document${eligibleDocs.length === 1 ? '' : 's'} in ${targetBatch.batchCode} (run ${runId}, session ${sessionId}): ${runFindings.length} finding${runFindings.length === 1 ? '' : 's'}, ${refreshedRelationships} link${refreshedRelationships === 1 ? '' : 's'} refreshed, ${addedRelationships} added. Human verification decisions preserved.`,
+    });
+
+    saveWorkspace(state);
+    res.json({
+      run,
+      findings: runFindings,
+      addedRelationships,
+      refreshedRelationships,
+      workspace: state,
+    });
+  });
+
+  // Historical / Demo evidence reconciliation analysis with Gemini (kept isolated from pending live uploads)
   app.post('/api/ai/reconcile', async (req, res) => {
     const state = loadWorkspace();
     const { batchId } = req.body ?? {};
@@ -657,10 +1748,12 @@ async function createApp() {
     try {
       const ai = getGeminiClient();
       const batchDocs = state.documents.filter(
-        (d) => targetBatch.documentIds.includes(d.id) || d.batchId === targetBatch.id
+        (d) =>
+          isDemoDocument(d) &&
+          (targetBatch.documentIds.includes(d.id) || d.batchId === targetBatch.id)
       );
-      const unassignedDocs = state.documents.filter((d) => !d.batchId);
-      const chain = computeBatchQuantityChain(targetBatch, state.documents);
+      const unassignedDocs = state.documents.filter((d) => isDemoDocument(d) && !d.batchId);
+      const chain = computeBatchQuantityChain(targetBatch, state.documents, 'demo');
 
       const promptPayload = {
         batch: {
@@ -681,6 +1774,28 @@ async function createApp() {
           material: d.materialDescription,
           quantity: d.quantity,
           unit: d.unit,
+          inputQuantity: d.inputQuantity,
+          inputUnit: d.inputUnit,
+          finishedOutputQuantity: d.finishedOutputQuantity,
+          finishedOutputUnit: d.finishedOutputUnit,
+          finishedOutputCount: d.finishedOutputCount,
+          finishedOutputCountUnit: d.finishedOutputCountUnit,
+          nominalUnitWeight: d.nominalUnitWeight,
+          processBalanceQuantity: d.processBalanceQuantity,
+          processBalanceUnit: d.processBalanceUnit,
+          dispatchedCount: d.dispatchedCount,
+          dispatchedCountUnit: d.dispatchedCountUnit,
+          inspectedCount: d.inspectedCount,
+          acceptedCount: d.acceptedCount,
+          heldCount: d.heldCount,
+          qcCountUnit: d.qcCountUnit,
+          inspectedWeight: d.inspectedWeight,
+          acceptedWeight: d.acceptedWeight,
+          heldWeight: d.heldWeight,
+          qcWeightUnit: d.qcWeightUnit,
+          qcWeightIsNominal: d.qcWeightIsNominal,
+          qcDispositionNote: d.qcDispositionNote,
+          quantityMappingNeedsReview: d.quantityMappingNeedsReview,
           remarks: d.remarks,
         })),
         unassignedDocuments: unassignedDocs.map((d) => ({
@@ -700,7 +1815,7 @@ async function createApp() {
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         system_instruction:
-          'You are an evidence reconciliation assistant for manufacturing MSMEs. Suggest semantic links between documents and give neutral, plain-language explanations of quantity or date differences. CRITICAL: Never accuse the business of fraud, wastage, or defect—state differences neutrally and ask for human confirmation. Never fabricate missing documents.',
+          'You are an evidence reconciliation assistant for manufacturing MSMEs. Suggest semantic links between documents and give neutral, plain-language explanations of quantity or date differences. Strictly follow deterministicQuantityChain: (1) Job-Work Slip material issued vs Production Register inputQuantity; (2) Production Register finished output vs QC presented (never substitute accepted for presented); (3) QC accepted vs Delivery Challan; (4) Production Register finished output vs Delivery Challan (never mislabel as QC -> Delivery). When a difference is explained by QC-held units for rework, state that neutrally. CRITICAL: Never accuse the business of fraud, wastage, unexplained loss, scrap, or defect—ask for human confirmation. Never fabricate missing documents.',
         input: `Analyze this batch record set and return structured JSON with neutral explanations and any suggested new links:\n${JSON.stringify(promptPayload, null, 2)}`,
         store: false,
         response_format: {
@@ -765,6 +1880,7 @@ async function createApp() {
             title: sanitizeText(link.title, 120),
             rationale: sanitizeText(link.rationale, 350),
             origin: 'ai',
+            scope: 'demo',
             status: 'ai_suggested',
           });
           addedCount++;
@@ -913,6 +2029,9 @@ async function createApp() {
     } else {
       if (!batch.documentIds.includes(doc.id)) batch.documentIds.push(doc.id);
       doc.batchId = batch.id;
+      if (!isDemoDocument(doc) && isPendingReconciliation(doc)) {
+        doc.uploadSessionId = getOrCreateActiveUploadSession(state, batch.id);
+      }
     }
     appendAuditEvent(state, {
       actor: state.business.ownerName,
@@ -943,10 +2062,28 @@ async function createApp() {
 
     try {
       const ai = getGeminiClient();
-      const batchDocs = state.documents.filter((d) => batch.documentIds.includes(d.id) || d.batchId === batch.id);
-      const batchRels = state.relationships.filter((r) => r.batchId === batch.id && r.status !== 'dismissed');
-      const batchFindings = state.findings.filter((f) => f.batchId === batch.id);
-      const chain = computeBatchQuantityChain(batch, state.documents);
+      const allBatchDocs = state.documents.filter((d) => batch.documentIds.includes(d.id) || d.batchId === batch.id);
+      const completedLiveDocs = allBatchDocs.filter((d) => !isDemoDocument(d) && isReconciliationCompleted(d));
+      const reportScope: 'live' | 'demo' = completedLiveDocs.length > 0 ? 'live' : 'demo';
+      const batchDocs =
+        reportScope === 'live'
+          ? completedLiveDocs
+          : allBatchDocs.filter((d) => isDemoDocument(d));
+      const latestActiveLiveRun =
+        reportScope === 'live'
+          ? (state.reconciliationRuns || []).find((r) => r.batchId === batch.id && !r.isSuperseded)
+          : undefined;
+      const batchRels = state.relationships.filter(
+        (r) => r.batchId === batch.id && r.status !== 'dismissed' && (r.scope || 'demo') === reportScope
+      );
+      const batchFindings = state.findings.filter((f) => {
+        if (f.batchId !== batch.id || (f.scope || 'demo') !== reportScope) return false;
+        if (reportScope === 'live' && latestActiveLiveRun && f.reconciliationRunId) {
+          return f.reconciliationRunId === latestActiveLiveRun.id;
+        }
+        return true;
+      });
+      const chain = computeBatchQuantityChain(batch, batchDocs, reportScope);
 
       const context = {
         business: state.business.businessName,
@@ -957,6 +2094,7 @@ async function createApp() {
         supplier: batch.supplierName,
         buyer: batch.buyerName,
         currentStage: batch.currentStage,
+        evidenceScope: reportScope,
         documents: batchDocs.map((d) => ({
           id: d.id,
           category: d.category,
@@ -964,21 +2102,43 @@ async function createApp() {
           date: d.documentDate,
           quantity: d.quantity,
           unit: d.unit,
+          inputQuantity: d.inputQuantity,
+          inputUnit: d.inputUnit,
+          finishedOutputQuantity: d.finishedOutputQuantity,
+          finishedOutputUnit: d.finishedOutputUnit,
+          finishedOutputCount: d.finishedOutputCount,
+          finishedOutputCountUnit: d.finishedOutputCountUnit,
+          nominalUnitWeight: d.nominalUnitWeight,
+          processBalanceQuantity: d.processBalanceQuantity,
+          processBalanceUnit: d.processBalanceUnit,
+          dispatchedCount: d.dispatchedCount,
+          dispatchedCountUnit: d.dispatchedCountUnit,
+          inspectedCount: d.inspectedCount,
+          acceptedCount: d.acceptedCount,
+          heldCount: d.heldCount,
+          qcCountUnit: d.qcCountUnit,
+          inspectedWeight: d.inspectedWeight,
+          acceptedWeight: d.acceptedWeight,
+          heldWeight: d.heldWeight,
+          qcWeightUnit: d.qcWeightUnit,
+          qcWeightIsNominal: d.qcWeightIsNominal,
+          qcDispositionNote: d.qcDispositionNote,
           status: d.processingStatus,
         })),
         relationships: batchRels.map((r) => ({
           title: r.title,
           status: r.status,
           delta: r.quantityDelta,
+          pieceCountDelta: r.pieceCountDelta,
         })),
         quantityChain: chain,
-        openFindings: batchFindings.map((f) => ({ type: f.type, title: f.title, metric: f.metricLabel })),
+        openFindings: batchFindings.map((f) => ({ type: f.type, severity: f.severity, title: f.title, metric: f.metricLabel })),
       };
 
       const interaction = await ai.interactions.create({
         model: 'gemini-helium',
         system_instruction:
-          'Write a crisp, factual executive evidence summary (3-4 short paragraphs max, plain professional language, no markdown headings) for a manufacturing batch report. Use ONLY the supplied facts. Clearly distinguish between user-verified evidence and pending/missing items. Never fabricate inspection results or assume causes for quantity differences.',
+          'Write a crisp, factual executive evidence summary (3-4 short paragraphs max, plain professional language, no markdown headings, use plain ASCII wording such as "to" instead of Unicode arrows) for a manufacturing batch report. Use ONLY the supplied facts and strictly follow quantityChain: (1) Job-Work Slip material issued vs Production Register inputQuantity; (2) Production Register finishedOutputQuantity and pieceCount vs Quality Inspection PRESENTED quantity and nominal weight (never substitute accepted for presented); (3) Quality Inspection ACCEPTED quantity and nominal weight vs Delivery Challan; (4) Production Register finished output vs Delivery Challan (never mislabel as QC to Delivery). Clearly note when any Production to Delivery difference is explained by QC-held units for rework. Clearly distinguish between user-verified evidence and pending/missing items, and finish every sentence cleanly. Never fabricate inspection results or label quantity differences or QC-held rework units as wastage, scrap, unexplained loss, or defect.',
         input: `Summarize the evidence status for this batch:\n${JSON.stringify(context, null, 2)}`,
         store: false,
       });
@@ -1005,14 +2165,26 @@ async function createApp() {
       return;
     }
 
-    const rels = state.relationships.filter((r) => r.batchId === batch.id && r.status !== 'dismissed');
-    const findings = state.findings.filter((f) => f.batchId === batch.id);
-    const verifiedCount = rels.filter((r) => r.status === 'verified_by_user').length;
-    const pendingCount = rels.filter((r) => r.status === 'ai_suggested' || r.status === 'pending_review').length;
-    const missingCount = findings.filter((f) => f.type === 'missing_supporting_record').length;
-    const discrepancyCount = findings.filter(
-      (f) => f.type === 'quantity_difference' || f.type === 'date_inconsistency' || f.type === 'supplier_mismatch'
-    ).length;
+    const allBatchDocs = state.documents.filter((d) => batch.documentIds.includes(d.id) || d.batchId === batch.id);
+    const hasCompletedLive = allBatchDocs.some((d) => !isDemoDocument(d) && isReconciliationCompleted(d));
+    const reportScope: 'live' | 'demo' = hasCompletedLive ? 'live' : 'demo';
+    const latestActiveLiveRun =
+      reportScope === 'live'
+        ? (state.reconciliationRuns || []).find((r) => r.batchId === batch.id && !r.isSuperseded)
+        : undefined;
+    const rels = state.relationships.filter(
+      (r) => r.batchId === batch.id && r.status !== 'dismissed' && (r.scope || 'demo') === reportScope
+    );
+    const findings = state.findings.filter((f) => {
+      if (f.batchId !== batch.id || (f.scope || 'demo') !== reportScope) return false;
+      if (reportScope === 'live' && latestActiveLiveRun && f.reconciliationRunId) {
+        return f.reconciliationRunId === latestActiveLiveRun.id;
+      }
+      return true;
+    });
+    const verificationSummary = computeVerificationSummary(rels, findings);
+    const cleanedAiSummary =
+      typeof aiSummary === 'string' && aiSummary.trim() ? sanitizeText(aiSummary, 12000) : undefined;
 
     const existing = state.reports.find((r) => r.batchId === batch.id);
     const now = new Date().toISOString();
@@ -1021,10 +2193,10 @@ async function createApp() {
           ...existing,
           generatedAt: now,
           generatedBy: state.business.ownerName,
-          aiSummary: typeof aiSummary === 'string' && aiSummary.trim() ? sanitizeText(aiSummary, 2500) : existing.aiSummary,
-          aiSummaryGeneratedAt: aiSummary ? now : existing.aiSummaryGeneratedAt,
+          aiSummary: finalizeSummaryNarrative(cleanedAiSummary ?? existing.aiSummary) || undefined,
+          aiSummaryGeneratedAt: cleanedAiSummary ? now : existing.aiSummaryGeneratedAt,
           aiSummaryModel: aiSummaryModel ? sanitizeText(aiSummaryModel, 60) : existing.aiSummaryModel,
-          verificationSummary: { verifiedCount, pendingCount, missingCount, discrepancyCount },
+          verificationSummary,
         }
       : {
           id: generateId('rep'),
@@ -1033,10 +2205,10 @@ async function createApp() {
           batchCode: batch.batchCode,
           generatedAt: now,
           generatedBy: state.business.ownerName,
-          aiSummary: typeof aiSummary === 'string' && aiSummary.trim() ? sanitizeText(aiSummary, 2500) : undefined,
-          aiSummaryGeneratedAt: aiSummary ? now : undefined,
+          aiSummary: cleanedAiSummary,
+          aiSummaryGeneratedAt: cleanedAiSummary ? now : undefined,
           aiSummaryModel: aiSummaryModel ? sanitizeText(aiSummaryModel, 60) : undefined,
-          verificationSummary: { verifiedCount, pendingCount, missingCount, discrepancyCount },
+          verificationSummary,
           shareConfig: {
             enabled: false,
             shareToken: `lot-${batch.batchCode.toLowerCase().replace(/[^a-z0-9]/g, '')}-${crypto.randomBytes(3).toString('hex')}`,
@@ -1117,68 +2289,7 @@ async function createApp() {
       res.status(404).json({ error: 'Associated batch not found.' });
       return;
     }
-    const chain = computeBatchQuantityChain(batch, state.documents);
-    const findings = state.findings.filter((f) => f.batchId === batch.id);
-    const batchDocs = state.documents.filter((d) => batch.documentIds.includes(d.id) || d.batchId === batch.id);
-
-    const timeline: PublicBuyerReportPayload['timeline'] = chain.map((m) => {
-      const doc = m.documentId ? batchDocs.find((d) => d.id === m.documentId) : undefined;
-      return {
-        stage: m.stage,
-        date: doc?.documentDate,
-        reference: report.shareConfig.includeSourceDocNames
-          ? doc?.documentNumber || doc?.fileName
-          : doc?.documentNumber || undefined,
-        quantityLabel: m.quantity !== null ? `${m.quantity} ${m.unit}` : undefined,
-        status: !doc
-          ? 'missing'
-          : doc.processingStatus === 'verified'
-            ? 'verified'
-            : 'pending_review',
-        note: !doc
-          ? 'Supporting record not provided in this shared pack.'
-          : m.status === 'difference' && report.shareConfig.includeUnresolvedDiscrepancies
-            ? m.deltaNote || 'Quantity difference under review.'
-            : doc.processingStatus === 'verified'
-              ? 'Confirmed by supplier business owner.'
-              : 'Pending final internal review.',
-      };
-    });
-
-    const payload: PublicBuyerReportPayload = {
-      reportNumber: report.reportNumber,
-      generatedAt: report.generatedAt,
-      businessName: state.business.businessName,
-      location: `${state.business.location}, ${state.business.state}`,
-      industry: state.business.industry,
-      batchCode: batch.batchCode,
-      productName: batch.productName,
-      productCode: batch.productCode,
-      rawMaterial: batch.rawMaterial,
-      materialGrade: batch.materialGrade,
-      currentStage: batch.currentStage,
-      supplierName: report.shareConfig.includeSupplierNames ? batch.supplierName : undefined,
-      timeline,
-      quantityReconciliation: chain.map((c) => ({
-        ...c,
-        documentId: undefined, // Never leak internal IDs
-        documentNumber: report.shareConfig.includeSourceDocNames ? c.documentNumber : undefined,
-      })),
-      missingEvidence: findings
-        .filter((f) => f.type === 'missing_supporting_record')
-        .map((f) => f.title),
-      unresolvedDiscrepancies: report.shareConfig.includeUnresolvedDiscrepancies
-        ? findings
-            .filter((f) => f.type !== 'missing_supporting_record')
-            .map((f) => f.title)
-        : [],
-      aiSummary: report.shareConfig.includeAiNotes ? report.aiSummary : undefined,
-      verificationSummary: report.verificationSummary,
-      shareNotice:
-        'Controlled buyer-facing view generated by LotLink AI. Private internal files, pricing, and unverified internal notes are excluded unless explicitly authorised by the supplier.',
-      isDemo: report.isDemo,
-    };
-
+    const payload = buildPublicBuyerReportPayload(state, report, batch);
     res.json({ report: payload });
   });
 

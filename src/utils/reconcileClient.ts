@@ -1,78 +1,85 @@
 import type {
   DocumentCategory,
   DocumentRecord,
+  HumanReviewStatus,
   ProductionBatch,
   QuantityStageMetric,
+  ReconciliationStatus,
   WorkspaceState,
 } from '../../server/types.ts';
+import { computeSemanticQuantityChain, computeVerificationSummary } from '../../server/quantitySemantics.ts';
+export { computeVerificationSummary };
 
-const STAGE_ORDER: Array<{
-  label: string;
-  categories: DocumentCategory[];
-}> = [
-  { label: 'Supplier Invoice', categories: ['supplier_invoice', 'purchase_invoice'] },
-  { label: 'Goods Receipt Note', categories: ['goods_receipt_note'] },
-  { label: 'Job-Work Slip', categories: ['job_work_slip'] },
-  { label: 'Production Register', categories: ['production_register'] },
-  { label: 'Quality Inspection', categories: ['quality_inspection_report'] },
-  { label: 'Delivery Challan', categories: ['delivery_challan'] },
-];
+export function isDemoDoc(doc: DocumentRecord): boolean {
+  return doc.recordOrigin === 'demo' || (doc.recordOrigin === undefined && doc.isDemo === true);
+}
+
+export function isPendingDoc(doc: DocumentRecord): boolean {
+  if (isDemoDoc(doc)) return false;
+  return !doc.reconciliationStatus || doc.reconciliationStatus === 'pending_reconciliation';
+}
+
+export function isCompletedDoc(doc: DocumentRecord): boolean {
+  if (isDemoDoc(doc)) return false;
+  return Boolean(
+    doc.reconciliationStatus &&
+      doc.reconciliationStatus !== 'demo_historical' &&
+      doc.reconciliationStatus !== 'pending_reconciliation'
+  );
+}
+
+export function getSegregationCounts(docs: DocumentRecord[]) {
+  let demo = 0;
+  let pending = 0;
+  let completed = 0;
+  for (const d of docs) {
+    if (isDemoDoc(d)) demo++;
+    else if (isPendingDoc(d)) pending++;
+    else completed++;
+  }
+  return { demo, pending, completed, total: docs.length };
+}
+
+export function getReconciliationStatusText(status?: ReconciliationStatus): string {
+  switch (status) {
+    case 'demo_historical':
+      return 'Demonstration data';
+    case 'pending_reconciliation':
+      return 'Pending reconciliation';
+    case 'completed_no_discrepancies':
+      return 'Completed – no discrepancies';
+    case 'completed_discrepancies_detected':
+      return 'Completed – discrepancies detected';
+    case 'awaiting_human_verification':
+      return 'Awaiting human verification';
+    case 'verified_by_user':
+      return 'Verified by user';
+    case 'rejected_by_user':
+      return 'Rejected by user';
+    default:
+      return 'Pending reconciliation';
+  }
+}
+
+export function getHumanReviewText(status?: HumanReviewStatus): string {
+  switch (status) {
+    case 'verified_by_user':
+      return 'Verified by user';
+    case 'rejected_by_user':
+      return 'Rejected by user';
+    default:
+      return 'Awaiting human review';
+  }
+}
+
+// Shared stage ordering and semantic quantity chain live in server/quantitySemantics.ts
 
 export function computeClientQuantityChain(
   batch: ProductionBatch,
-  documents: DocumentRecord[]
+  documents: DocumentRecord[],
+  scope: 'all' | 'demo' | 'live' = 'all'
 ): QuantityStageMetric[] {
-  const batchDocs = documents.filter((d) => batch.documentIds.includes(d.id) || d.batchId === batch.id);
-  const metrics: QuantityStageMetric[] = [];
-  let prevQty: number | null = null;
-  let prevUnit = 'kg';
-
-  for (const stage of STAGE_ORDER) {
-    const match = batchDocs.find((d) => stage.categories.includes(d.category));
-    if (!match) {
-      metrics.push({
-        stage: stage.label,
-        quantity: null,
-        unit: prevUnit,
-        deltaFromPrevious: null,
-        status: 'missing',
-      });
-      continue;
-    }
-    const qty = typeof match.quantity === 'number' && !Number.isNaN(match.quantity) ? match.quantity : null;
-    const unit = match.unit || 'kg';
-    let delta: number | null = null;
-    let status: QuantityStageMetric['status'] = 'matched';
-    let deltaNote: string | undefined;
-
-    if (qty !== null && prevQty !== null) {
-      if (unit.toLowerCase() === prevUnit.toLowerCase()) {
-        delta = Number((qty - prevQty).toFixed(2));
-        if (delta !== 0) {
-          status = 'difference';
-          deltaNote = `Difference of ${Math.abs(delta)} ${unit} compared to previous stage. Requires human review — do not assume wastage, defect, or loss.`;
-        }
-      } else {
-        status = 'unit_converted';
-        deltaNote = `Unit changed from ${prevUnit} to ${unit}; confirm conversion manually.`;
-      }
-    }
-    if (qty !== null) {
-      prevQty = qty;
-      prevUnit = unit;
-    }
-    metrics.push({
-      stage: stage.label,
-      documentId: match.id,
-      documentNumber: match.documentNumber || match.fileName,
-      quantity: qty,
-      unit,
-      deltaFromPrevious: delta,
-      deltaNote,
-      status,
-    });
-  }
-  return metrics;
+  return computeSemanticQuantityChain(batch, documents, scope);
 }
 
 export function computeClientCompleteness(batch: ProductionBatch, state: WorkspaceState) {
